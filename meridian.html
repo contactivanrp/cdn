@@ -31,18 +31,18 @@
     font-size: 120px; /* replaced by JS based on screen width */
     letter-spacing: 0.02em;
     line-height: 1;
-    padding-bottom: 20px; /* space below the time; lifts it 10px above dead center */
   }
   /* Narrow gap before AM/PM, like macOS — about half a normal space.
      Done with margin instead of a special space character so no font can render it as a box. */
   #ap {
     margin-left: 0.12em;
   }
-  /* Tap anywhere to swap to white text on black. */
-  html.inverted, html.inverted body {
+  /* Tap to switch between light and dark. */
+  html.dark, html.dark body {
     background: #000;
     color: #fff;
   }
+
   html, body {
     -webkit-tap-highlight-color: rgba(0,0,0,0); /* no grey flash on tap */
     -webkit-user-select: none;
@@ -136,13 +136,20 @@
   syncTime();
   setInterval(syncTime, 3600000);
 
-  // Tap once to invert colors. The choice is remembered when the browser allows it.
+  // Tap to switch between light and dark. The choice is remembered when the browser allows it.
   var root = document.documentElement;
-  function setInverted(on) {
-    root.className = on ? "inverted" : "";
-    try { localStorage.setItem("clockInverted", on ? "1" : "0"); } catch (e) {}
+  var MODES = ["light", "dark"];
+  var mode = "light";
+  function setMode(m) {
+    mode = m;
+    root.className = m === "light" ? "" : m;
+    try { localStorage.setItem("clockMode", m); } catch (e) {}
   }
-  try { if (localStorage.getItem("clockInverted") === "1") root.className = "inverted"; } catch (e) {}
+  try {
+    var saved = localStorage.getItem("clockMode");
+    if (!saved && localStorage.getItem("clockInverted") === "1") saved = "dark"; // older setting
+    for (var i = 0; i < MODES.length; i++) if (MODES[i] === saved) { mode = saved; root.className = saved === "light" ? "" : saved; }
+  } catch (e) {}
   // Every tap also asks for full screen (browsers only allow this from a tap).
   // Uses whichever version the browser has; silently does nothing if it has none.
   function goFullscreen() {
@@ -175,9 +182,26 @@
   document.onclick = function () {
     keepAwake(); // some browsers only grant the lock after a tap
     goFullscreen();
-    setInverted(root.className !== "inverted");
+    var next = 0;
+    for (var i = 0; i < MODES.length; i++) if (MODES[i] === mode) next = (i + 1) % MODES.length;
+    setMode(MODES[next]);
   };
   keepAwake();
+
+  // Hide the mouse cursor until it moves, then hide it again after 2s of stillness.
+  // Uses root.style (not className) so it never clashes with the colour mode.
+  var cursorTimer = null;
+  var cursorShown = true;
+  function hideCursor() {
+    root.style.cursor = "none";
+    cursorShown = false;
+  }
+  document.onmousemove = function () {
+    if (!cursorShown) { root.style.cursor = ""; cursorShown = true; }
+    clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(hideCursor, 2000);
+  };
+  hideCursor();
 
   size();
   tick();
