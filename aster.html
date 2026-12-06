@@ -6,7 +6,7 @@
 <!-- Black from the very first paint: browser bar/UI color, dark canvas, no white flash. -->
 <meta name="theme-color" content="#000000">
 <meta name="color-scheme" content="dark">
-<title>Clock</title>
+<title>Aster</title>
 <!-- Outfit Medium (500) from Google Fonts; old browsers are served a TTF they can read. -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Outfit:500">
 <style>
@@ -59,7 +59,7 @@
   }
   .frost-on #wrap { z-index: 2; }
   .frost-on #clock-frost { display: block; }
-  .frost-on #hm, .frost-on #ap { color: rgba(255,255,255,0.24); }
+  .frost-on #hm, .frost-on #ap { color: rgba(230,143,240,0.24); }
   #clock-baseline {
     display: inline-block;
     width: 0;
@@ -68,6 +68,12 @@
     margin: 0;
     vertical-align: baseline;
   }
+  /* Fade both the sharp text and its clipped frost with the orbit canvas. */
+  #wrap, #clock-frost {
+    -webkit-transition: opacity 2s;
+    transition: opacity 2s;
+  }
+  .clock-fade-in #wrap, .clock-fade-in #clock-frost { opacity: 0; }
   /* Orbits layer: a full-screen canvas behind the clock. */
   #orbits {
     position: fixed;
@@ -92,6 +98,17 @@
   var root = document.documentElement;
   var shown = "";
   var timer = null;
+  var fadeSafety = null;
+  function revealClock() {
+    clearTimeout(fadeSafety);
+    root.className = root.className.replace(/\s*clock-fade-in\b/g, "");
+  }
+  // Hide before the first time update; e-ink readers retain the instant plain clock.
+  if (!/Kindle|Silk|Kobo|Nook/i.test(navigator.userAgent || "") &&
+      window.CanvasRenderingContext2D) {
+    root.className += " clock-fade-in";
+    fadeSafety = setTimeout(revealClock, 10000);
+  }
 
   function format(d) {
     var h = d.getHours();
@@ -246,7 +263,7 @@
     var ua = navigator.userAgent || "";
     if (/Kindle|Silk|Kobo|Nook/i.test(ua)) return;
     var cv = document.createElement("canvas");
-    if (!cv.getContext) return;
+    if (!cv.getContext) { revealClock(); return; }
     // Wide color, best available first:
     //  1. Display P3: the screen can show it, the canvas really works in it, and the
     //     canvas understands P3 colors (checked by setting one and reading it back, and
@@ -267,7 +284,7 @@
     } catch (e3) { P3 = false; }
     var CS = P3 ? { colorSpace: "display-p3" } : undefined;
     var ctx = cv.getContext("2d", CS);
-    if (!ctx) return;
+    if (!ctx) { revealClock(); return; }
     cv.id = "orbits";
     var sm = /[?&]speed=([\d.]+)/.exec(location.search);
     var SPEED = sm ? Math.max(0.1, parseFloat(sm[1])) : 1;   // ?speed=3 to fast-forward
@@ -867,7 +884,10 @@
       spawn(true, 0); spawn(true, 1); spawn(true, 2); spawn(true, 3);
       nextSpawn = last + 8000 / SPEED;
       raf(frame);
-      setTimeout(function () { cv.style.opacity = "1"; }, 50);
+      setTimeout(function () {
+        cv.style.opacity = "1";
+        revealClock();
+      }, 50);
       if (window.addEventListener) window.addEventListener("resize", onResize, false);
     }
 
