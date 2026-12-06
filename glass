@@ -1,0 +1,1142 @@
+<!DOCTYPE html>
+<html style="background:#000;color:#fff">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<!-- Black from the very first paint: browser bar/UI color, dark canvas, no white flash. -->
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<title>Aster</title>
+<!-- Outfit Medium (500) from Google Fonts; old browsers are served a TTF they can read. -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Outfit:500">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #000;
+    color: #fff;
+    overflow: hidden;
+    -webkit-tap-highlight-color: rgba(0,0,0,0); /* no gray flash on tap */
+    -webkit-user-select: none;
+  }
+  /* display:table centering works on the oldest Kindle WebKit (no flexbox needed) */
+  #wrap {
+    display: table;
+    width: 100%;
+    height: 100%;
+    position: relative; /* sits above the sand layer */
+    z-index: 1;
+  }
+  #time {
+    display: table-cell;
+    vertical-align: middle;
+    text-align: center;
+    font-family: "Outfit", "Futura", "Century Gothic", sans-serif;
+    font-weight: 500;
+    font-size: 120px; /* replaced by JS based on screen width */
+    letter-spacing: 0.02em;
+    line-height: 1;
+  }
+  /* Narrow gap before AM/PM, like macOS — about half a normal space.
+     Done with margin instead of a special space character so no font can render it as a box. */
+  #ap {
+    margin-left: 0.12em;
+  }
+  /* Glass clock: where the worms run, the time is redrawn inside their canvas as a
+     pane of glass (see the script), and this text fades away underneath it. The text
+     stays in the page for layout, and as the plain white clock everywhere else. */
+  #hm, #ap { -webkit-transition: color 2s; transition: color 2s; }
+  .glass #hm, .glass #ap { color: rgba(255,255,255,0); }
+  /* While the glass is getting ready, the white text never shows: the clock fades in
+     straight as glass. (If the glass can't start, the white clock is brought back.) */
+  .glass-wait #hm, .glass-wait #ap { color: rgba(255,255,255,0); -webkit-transition: none; transition: none; }
+  /* Orbits layer: a full-screen canvas behind the clock. */
+  #orbits {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 0;
+    opacity: 0;
+    -webkit-transition: opacity 2s;
+    transition: opacity 2s;
+  }
+</style>
+</head>
+<body style="background:#000;color:#fff">
+<div id="wrap"><div id="time"><span id="hm">&nbsp;</span><span id="ap"></span></div></div>
+<script>
+  // ES5 only — the old Kindle "Experimental Browser" is an ancient WebKit.
+  var el = document.getElementById("time");
+  var hmEl = document.getElementById("hm");
+  var apEl = document.getElementById("ap");
+  var root = document.documentElement;
+  var shown = "";
+  var timer = null;
+
+  function format(d) {
+    var h = d.getHours();
+    var m = d.getMinutes();
+    var ampm = h < 12 ? "AM" : "PM";
+    h = h % 12;
+    if (h === 0) h = 12;
+    return [h + ":" + (m < 10 ? "0" : "") + m, ampm];
+  }
+
+  function size() {
+    var w = window.innerWidth || document.documentElement.clientWidth;
+    var h = window.innerHeight || document.documentElement.clientHeight;
+    // Fit "12:00PM" comfortably across the width, but never taller than the screen allows.
+    el.style.fontSize = Math.floor(Math.min(w * 0.19, h * 0.6)) + "px";
+  }
+
+  // ---- Accurate time ----
+  // offset corrects a device clock that has drifted (see syncTime below). Normally 0.
+  var offset = 0;
+  function nowMs() { return new Date().getTime() + offset; }
+
+  function tick() {
+    var ms = nowMs();
+    var now = new Date(ms);
+    var parts = format(now);
+    var s = parts[0] + parts[1];
+    // Only touch the DOM when the text actually changes → one e-ink redraw per minute.
+    if (s !== shown) {
+      hmEl.innerHTML = parts[0];
+      apEl.innerHTML = parts[1];
+      shown = s;
+    }
+    // Re-aim at the next minute boundary every time, so timer drift never accumulates.
+    // +50ms lands safely after :00. If a timer fires early anyway, the minute hasn't
+    // changed yet, nothing is redrawn, and it simply re-aims at the same boundary.
+    var delay = 60000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50;
+    clearTimeout(timer);
+    timer = setTimeout(tick, delay);
+  }
+
+  // Safety net: timers can be paused by device sleep, delayed by a busy browser, or
+  // thrown off when the system clock is adjusted. Every 10s, do a cheap check (no
+  // drawing) and catch up immediately if the minute on screen is wrong.
+  setInterval(function () {
+    var parts = format(new Date(nowMs()));
+    if (parts[0] + parts[1] !== shown) tick();
+  }, 10000);
+
+  // Clock correction: old Kindles' clocks can drift by minutes. When the page is served
+  // over http(s), compare against the web server's clock (the Date header) on load and
+  // then hourly. Only corrects when the device is off by more than 2s, so a good clock
+  // is left alone.
+  function syncTime() {
+    if (!/^https?:$/.test(location.protocol) || !window.XMLHttpRequest) return;
+    var x = new XMLHttpRequest();
+    var t0 = new Date().getTime();
+    try {
+      x.open("HEAD", location.pathname + "?t=" + t0, true);
+      x.setRequestHeader("Cache-Control", "no-cache");
+    } catch (e) { return; }
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) return;
+      var t1 = new Date().getTime();
+      var h = x.getResponseHeader("Date");
+      var server = h ? Date.parse(h) : NaN;
+      if (isNaN(server) || t1 - t0 > 3000) return; // no header, or too slow to trust
+      // The header only has whole seconds, so assume the middle of that second,
+      // and assume it was stamped halfway through the round trip.
+      var est = server + 500 - (t0 + t1) / 2;
+      var newOffset = Math.abs(est) > 2000 ? est : 0;
+      if (Math.abs(newOffset - offset) > 500) { offset = newOffset; tick(); }
+    };
+    try { x.send(null); } catch (e) {}
+  }
+  syncTime();
+  setInterval(syncTime, 3600000);
+
+  // A tap asks for full screen (browsers only allow this from a tap).
+  // Uses whichever version the browser has; silently does nothing if it has none.
+  function goFullscreen() {
+    var fsEl = document.fullscreenElement || document.webkitFullscreenElement ||
+               document.webkitCurrentFullScreenElement || document.mozFullScreenElement;
+    if (fsEl) return;
+    var req = root.requestFullscreen || root.webkitRequestFullscreen ||
+              root.webkitRequestFullScreen || root.mozRequestFullScreen || root.msRequestFullscreen;
+    if (!req) return;
+    try {
+      var p = req.call(root);
+      if (p && p["catch"]) p["catch"](function () {});
+    } catch (e) {}
+  }
+
+  // Keep the screen awake on newer devices (Screen Wake Lock API).
+  // Needs https or localhost. Old Kindles don't have it, so this does nothing there.
+  var wakeLock = null;
+  function keepAwake() {
+    if (wakeLock || !navigator.wakeLock || document.hidden) return;
+    try {
+      navigator.wakeLock.request("screen").then(function (lock) {
+        wakeLock = lock;
+        // The browser drops the lock when the page is hidden; forget it so we ask again.
+        lock.addEventListener("release", function () { wakeLock = null; });
+      }, function () {});
+    } catch (e) {}
+  }
+
+  document.onclick = function () {
+    keepAwake(); // some browsers only grant the lock after a tap
+    goFullscreen();
+  };
+  keepAwake();
+
+  // Hide the mouse cursor until it moves, then hide it again after 2s of stillness.
+  var cursorTimer = null;
+  var cursorShown = true;
+  function hideCursor() {
+    root.style.cursor = "none";
+    cursorShown = false;
+  }
+  document.onmousemove = function () {
+    if (!cursorShown) { root.style.cursor = ""; cursorShown = true; }
+    clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(hideCursor, 2000);
+  };
+  hideCursor();
+
+  size();
+  tick();
+  window.onresize = size;
+  // If the Kindle wakes from sleep or the tab regains focus, resync immediately.
+  window.onfocus = tick;
+  document.addEventListener && document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { tick(); keepAwake(); }
+  }, false);
+</script>
+<script>
+  // ---- Orbiting the Time ----
+  // Soft vector worms that orbit each other. Each worm's head has real weight and pulls
+  // hard on the others, so they pair up, circle, swing close and fly apart: speeding up
+  // as they fall together, slowing as they drift away. A faint, wide pull from behind
+  // the clock keeps them in the neighborhood, but it has no deep well in the middle,
+  // so worms swing through and out the other side instead of piling up there. Nothing
+  // bleeds their energy away, so orbits don't decay into a clump. Worms steer like creatures: gravity bends
+  // their course, but they can only turn so sharply and never stall, so they never
+  // fold back on themselves. The body trails behind the head like a soft
+  // rope. Every worm on screen has its own gradient, and when two come near, their
+  // colors bleed into each other on the sides that face each other, then recover as
+  // they part. Light to run: plain canvas strokes, about 30 frames a second, and it
+  // pauses when the page is hidden. ES5; skipped on e-ink readers.
+  (function () {
+    var ua = navigator.userAgent || "";
+    if (/Kindle|Silk|Kobo|Nook/i.test(ua)) return;
+    var cv = document.createElement("canvas");
+    if (!cv.getContext) return;
+    // Wide color: if this screen and browser can show Display P3, every canvas works in
+    // P3 so the worms can use the richer reds, pinks and oranges sRGB can't reach.
+    var P3 = false;
+    try {
+      if (window.matchMedia && matchMedia("(color-gamut: p3)").matches) {
+        var t3 = document.createElement("canvas").getContext("2d", { colorSpace: "display-p3" });
+        P3 = !!(t3 && t3.getContextAttributes && t3.getContextAttributes().colorSpace === "display-p3");
+      }
+    } catch (e3) { P3 = false; }
+    var CS = P3 ? { colorSpace: "display-p3" } : undefined;
+    var ctx = cv.getContext("2d", CS);
+    if (!ctx) return;
+    cv.id = "orbits";
+    var root2 = document.documentElement;
+    root2.className += " glass-wait";
+    setTimeout(function () {             // safety net: if the glass never appears, show the white clock
+      if (!G.on) root2.className = root2.className.replace(/\s*glass-wait/g, "");
+    }, 7000);
+
+    var sm = /[?&]speed=([\d.]+)/.exec(location.search);
+    var SPEED = sm ? Math.max(0.1, parseFloat(sm[1])) : 1;   // ?speed=3 to fast-forward
+
+    var raf = window.requestAnimationFrame || window.webkitRequestAnimationFrame ||
+              function (f) { return setTimeout(f, 33); };
+    var MAX = 8, NODES = 16, SUB = 5, FRAME_MS = 32;          // ~30 fps is plenty
+    var W, H, S, dpr, CX, CY, GM, GP, EPS, VMIN, VMAX, TURN;
+    var BX, BY, HL = 0, lastMeasure = 0;   // the gravity bar behind the time: center and half-length
+    // The central pull isn't a point: it's stretched along the time itself, so worms
+    // swing in long loops around the whole clock. Measured from the time on screen.
+    function measureBar() {
+      var hm = document.getElementById("hm"), ap = document.getElementById("ap");
+      BX = CX; BY = CY;
+      if (hm && hm.getBoundingClientRect) {
+        var a = hm.getBoundingClientRect(), b = ap ? ap.getBoundingClientRect() : a;
+        var l = Math.min(a.left, b.left), r = Math.max(a.right, b.right);
+        if (r > l) { BX = (l + r) / 2; BY = a.top + a.height / 2; HL = (r - l) * 0.45; }
+      }
+    }
+    function barDelta(x, y) {   // vector from a point to the nearest spot on the bar
+      var px = x < BX - HL ? BX - HL : x > BX + HL ? BX + HL : x;
+      return [px - x, BY - y];
+    }
+    var worms = [];
+    var nextSpawn = 0, last = 0, lastDraw = 0;
+
+    function rand(a, b) { return a + Math.random() * (b - a); }
+    function now() { return new Date().getTime(); }
+    function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+    function hex(h) { return [parseInt(h.substr(1, 2), 16), parseInt(h.substr(3, 2), 16), parseInt(h.substr(5, 2), 16)]; }
+    function mix(c, d, k) { return [c[0] + (d[0] - c[0]) * k, c[1] + (d[1] - c[1]) * k, c[2] + (d[2] - c[2]) * k]; }
+
+    // ---- OKLab: colors are blended in a perceptual space, so a blend between two
+    // colors keeps its brightness and hue path even instead of sagging gray or muddy.
+    function lin(v) { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }
+    function gam(v) { return v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055; }
+    function cbrt(v) { return v < 0 ? -Math.pow(-v, 1 / 3) : Math.pow(v, 1 / 3); }
+    function linToOK(r, g, b) {
+      var l = cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+      var m = cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+      var q = cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+      return [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * q,
+              1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * q,
+              0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * q];
+    }
+    function okToLin(L, a, b) {
+      var l = L + 0.3963377774 * a + 0.2158037573 * b, m = L - 0.1055613458 * a - 0.0638541728 * b, q = L - 0.0894841775 * a - 1.2914855480 * b;
+      l = l * l * l; m = m * m * m; q = q * q * q;
+      return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * q,
+              -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * q,
+              -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * q];
+    }
+    function toOK(c) { return c.__ok || linToOK(lin(c[0]), lin(c[1]), lin(c[2])); }
+    function fromOK(o) {
+      var v = okToLin(o[0], o[1], o[2]);
+      return [clamp(gam(v[0]), 0, 1) * 255, clamp(gam(v[1]), 0, 1) * 255, clamp(gam(v[2]), 0, 1) * 255];
+    }
+    function mixOK(c, d, k) {
+      if (k <= 0) return c;
+      var A = toOK(c), B = toOK(d);
+      return fromOK([A[0] + (B[0] - A[0]) * k, A[1] + (B[1] - A[1]) * k, A[2] + (B[2] - A[2]) * k]);
+    }
+
+    // ---- Output. On a P3 screen each final color is pushed a little further out in
+    // chroma (same lightness and hue), kept inside what P3 can show, and handed to the
+    // canvas as a P3 color. Elsewhere it stays plain sRGB.
+    var P3BOOST = 1.18;
+    function linP3(r, g, b) {
+      return [0.8224621 * r + 0.1775380 * g, 0.0331941 * r + 0.9668058 * g, 0.0170827 * r + 0.0723974 * g + 0.9105199 * b];
+    }
+    function inP3(o, k) {
+      var v = okToLin(o[0], o[1] * k, o[2] * k), p = linP3(v[0], v[1], v[2]);
+      return p[0] >= -0.0005 && p[1] >= -0.0005 && p[2] >= -0.0005 && p[0] <= 1.0005 && p[1] <= 1.0005 && p[2] <= 1.0005 ? p : null;
+    }
+    function toDisp(c, out) {         // final color → the triple the canvas is given (0–255)
+      if (!P3) { out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; return out; }
+      var o = linToOK(lin(c[0]), lin(c[1]), lin(c[2])), p = inP3(o, P3BOOST);
+      if (!p) {                       // too far: find the strongest push that still fits
+        var lo = 1, hi = P3BOOST;
+        p = inP3(o, 1);
+        for (var it = 0; it < 6; it++) { var mid = (lo + hi) / 2, pm = inP3(o, mid); if (pm) { lo = mid; p = pm; } else hi = mid; }
+      }
+      out[0] = clamp(gam(p[0]), 0, 1) * 255; out[1] = clamp(gam(p[1]), 0, 1) * 255; out[2] = clamp(gam(p[2]), 0, 1) * 255;
+      return out;
+    }
+    function fmt(r, g, b) {
+      r = r < 0 ? 0 : r > 255 ? 255 : r; g = g < 0 ? 0 : g > 255 ? 255 : g; b = b < 0 ? 0 : b > 255 ? 255 : b;
+      if (P3) return "color(display-p3 " + (r / 255).toFixed(4) + " " + (g / 255).toFixed(4) + " " + (b / 255).toFixed(4) + ")";
+      return "rgb(" + (r | 0) + "," + (g | 0) + "," + (b | 0) + ")";
+    }
+
+    // Gradients from the references, head → middle → tail.
+    // Each worm runs head → tail through its own run of colors. Bright sherbet runs,
+    // plus deeper inky ones (navy, plum, violet) like the reference art.
+    var PALETTES = [
+      ["#ff7a1a", "#ffb3a0", "#ffc8f0", "#b9a4ff", "#9fb4ff"],   // orange → blush → lavender → periwinkle
+      ["#ff8a6a", "#e0328f", "#8a1673", "#3b2a9e", "#4d7dff"],   // coral → magenta → plum → indigo → blue
+      ["#1c2380", "#4a4fd8", "#8f9bff", "#e6d4ff"],              // navy → cobalt → periwinkle → lilac
+      ["#ff4d1f", "#ff7a2a", "#ffb02e", "#ffe14a"],              // tomato → orange → mango → yellow
+      ["#b06bff", "#9a86ff", "#a9d4ff", "#d8f4ff"],              // violet → lavender → ice blue
+      ["#2a1470", "#7a3cff", "#c46bff", "#7fd6ff"],              // ink → violet → orchid → cyan glint
+      ["#ffb020", "#ff8ac0", "#c2309a", "#5b1a78"],              // mango → pink → berry → plum
+      ["#ff2d8a", "#ff7a59", "#ffc2e0"],                         // hot pink → coral → blush
+      ["#00b8ff", "#7a5cff", "#ff4fd8", "#ffb3e6"],              // cyan → violet → magenta → pink
+      ["#3f6bff", "#ff9ad5", "#ffe3f1", "#ff7a3d"],              // blue → pink → pearl → orange
+      ["#ffd23d", "#ff8a3d", "#ff4fa3", "#8a3cff"],              // sun → orange → pink → violet
+      ["#ff5e7e", "#ffa24d", "#ffe066"]                          // coral → mango → butter
+    ];
+    for (var pi = 0; pi < PALETTES.length; pi++)
+      for (var pj = 0; pj < PALETTES[pi].length; pj++) {
+        var hc = hex(PALETTES[pi][pj]);
+        hc.__ok = linToOK(lin(hc[0]), lin(hc[1]), lin(hc[2]));   // cached for blending
+        PALETTES[pi][pj] = hc;
+      }
+
+    // Mixing two colors in RGB can sag into murky browns and grays, so every blend is
+    // lifted back to full brightness and a little extra saturation.
+    // Green is never allowed to lead either: if a blend (say yellow meeting blue) drifts
+    // toward green or khaki, green is held just under the warmer or cooler channel, which
+    // turns it back into yellow, peach, cyan or lilac.
+    function vivid(c) {
+      // Cool colors (blues, violets, magentas, plums) may stay deep and inky; warm ones
+      // (reds, oranges, yellows) are lifted to full brightness, because a dark warm color
+      // is exactly what reads as brown. The two blend smoothly by hue, so color never
+      // jumps in brightness as it shifts.
+      var hi = Math.max(c[0], c[1], c[2]) || 1;
+      var coolR = clamp((c[2] / (c[0] + 1) - 0.3) / 0.35, 0, 1);       // blue vs red
+      var coolG = clamp((c[2] - c[1]) / 60 + 0.5, 0, 1);              // blue vs green
+      var cool = coolR * coolG; cool = cool * cool * (3 - 2 * cool);
+      var top = 255 + (Math.max(hi, 70) - 255) * cool, k = top / hi;
+      var r = clamp(top - (top - c[0] * k) * 1.15, 0, 255);
+      var g = clamp(top - (top - c[1] * k) * 1.15, 0, 255);
+      var b = clamp(top - (top - c[2] * k) * 1.15, 0, 255);
+      var cap = Math.max(r, b) * 0.9;
+      if (g > cap) g = cap;
+      return [r, g, b];
+    }
+    function colorAt(pal, t) {
+      t = clamp(t, 0, 1);
+      var f = t * (pal.length - 1), i = Math.min(Math.floor(f), pal.length - 2);
+      return vivid(mixOK(pal[i], pal[i + 1], f - i));
+    }
+
+    function setup() {
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      W = window.innerWidth || root.clientWidth;
+      H = window.innerHeight || root.clientHeight;
+      cv.width = Math.round(W * dpr);
+      cv.height = Math.round(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.lineCap = "round";
+      S = Math.min(W, H) / 900;
+      CX = W / 2; CY = H / 2;
+      measureBar();
+      GM = 1.1e7 * S * S * S;    // the faint pull from behind the clock
+      VMIN = 70 * S; VMAX = 1150 * S;   // never stall, never go wild
+      TURN = 4.2;                // most a worm can turn, in radians per second
+      GP = 560 * S;              // the worms' strong pull on each other (× r²)
+      EPS = 260 * S;             // wide and shallow: no pit in the middle to fall into
+    }
+
+    // A palette nobody on screen is wearing, so every worm is its own.
+    function freePalette() {
+      var free = [];
+      for (var i = 0; i < PALETTES.length; i++) {
+        var used = false;
+        for (var j = 0; j < worms.length; j++) if (worms[j].pal === PALETTES[i]) used = true;
+        if (!used) free.push(PALETTES[i]);
+      }
+      if (!free.length) free = PALETTES;
+      return free[Math.floor(Math.random() * free.length)];
+    }
+
+    // The first worms are dealt out evenly around the clock, all circling the same way,
+    // so they start as a calm carousel instead of piling up in the middle.
+    var firstTurn = Math.random() < 0.5 ? 1 : -1, firstAngle = rand(0, Math.PI * 2);
+    function spawn(early, slot) {
+      var r = rand(30, 60) * S;
+      // Pick a starting spot well clear of every other worm (several tries, keeping the
+      // roomiest), so two never appear on top of each other.
+      var x = 0, y = 0, bestGap = -1e9, tries, ca, cx0, cy0, gap, j0, f0;
+      for (tries = 0; tries < 16; tries++) {
+        if (early) {
+          ca = firstAngle + slot * Math.PI / 2 + rand(-0.3, 0.3);
+          f0 = rand(0.5, 0.75);
+          cx0 = CX + Math.cos(ca) * CX * f0; cy0 = CY + Math.sin(ca) * CY * f0;
+        } else {
+          // Just past the nearest edge (an ellipse hugging the screen), not out in the
+          // far corners, so every newcomer properly crosses the view.
+          ca = rand(0, Math.PI * 2);
+          cx0 = CX + Math.cos(ca) * (CX + r * 3); cy0 = CY + Math.sin(ca) * (CY + r * 3);
+        }
+        gap = 1e9;
+        for (j0 = 0; j0 < worms.length; j0++) {
+          var gx = worms[j0].x - cx0, gy = worms[j0].y - cy0;
+          gap = Math.min(gap, Math.sqrt(gx * gx + gy * gy) - (worms[j0].r + r) * 5);
+        }
+        if (gap > bestGap) { bestGap = gap; x = cx0; y = cy0; }
+        if (gap > 0) break;
+      }
+      var D = Math.sqrt((x - CX) * (x - CX) + (y - CY) * (y - CY)) || 1;
+      var ang = Math.atan2(y - CY, x - CX), v, aim;
+      if (early) {
+        // Already in orbit: moving sideways at about circular speed.
+        v = Math.sqrt(GM * D * D / Math.pow(D * D + EPS * EPS, 1.5)) * rand(0.85, 1.0);
+        aim = ang + firstTurn * Math.PI / 2;
+      } else {
+        // Dive in across the screen, aimed a little to one side of the middle so it
+        // swings around rather than straight through, slower than escape speed so it stays.
+        v = Math.sqrt(2 * GM / Math.sqrt(D * D + EPS * EPS)) * rand(0.5, 0.68);
+        aim = ang + Math.PI + (Math.random() < 0.5 ? 1 : -1) * rand(0.12, 0.38);
+      }
+      var vx = Math.cos(aim) * v, vy = Math.sin(aim) * v;
+      var seg = r * 0.42, nodes = [], sp = Math.sqrt(vx * vx + vy * vy) || 1;
+      for (var i = 0; i < NODES; i++) nodes.push([x - vx / sp * seg * i, y - vy / sp * seg * i]);
+      worms.push({
+        x: x, y: y, vx: vx, vy: vy, r: r, m: r * r, seg: seg, nodes: nodes,
+        pal: freePalette(), born: now(), life: rand(90000, 200000) / SPEED, z: Math.random()
+      });
+      worms.sort(function (a, b) { return a.z - b.z; });
+    }
+
+    function step(dt) {
+      var n = worms.length, i, j, a, b, dx, dy, d2, d, f;
+      for (i = 0; i < n; i++) {
+        a = worms[i];
+        var bd = barDelta(a.x, a.y);
+        dx = bd[0]; dy = bd[1];
+        d2 = dx * dx + dy * dy + EPS * EPS;
+        f = GM / (d2 * Math.sqrt(d2));
+        a.ax = dx * f; a.ay = dy * f;
+      }
+      // Every worm pulls on every other. Softened by their sizes, so close passes are
+      // fast, sweeping slingshots rather than crashes.
+      for (i = 0; i < n; i++) {
+        a = worms[i];
+        for (j = i + 1; j < n; j++) {
+          b = worms[j];
+          dx = b.x - a.x; dy = b.y - a.y;
+          var soft = (a.r + b.r) * 0.95;   // big soft bodies: they tug, swing past, rarely lock together
+          d2 = dx * dx + dy * dy + soft * soft;
+          d = Math.sqrt(d2);
+          f = GP / (d2 * d);
+          a.ax += dx * f * b.m; a.ay += dy * f * b.m;
+          b.ax -= dx * f * a.m; b.ay -= dy * f * a.m;
+        }
+      }
+      var t = now();
+      for (i = 0; i < n; i++) {
+        a = worms[i];
+        var h0 = Math.atan2(a.vy, a.vx);
+        var nvx = a.vx + a.ax * dt, nvy = a.vy + a.ay * dt;
+        var speed = Math.sqrt(nvx * nvx + nvy * nvy);
+        // Gravity may bend the course, but only so far each moment.
+        var turn = Math.atan2(nvy, nvx) - h0;
+        while (turn > Math.PI) turn -= 2 * Math.PI;
+        while (turn < -Math.PI) turn += 2 * Math.PI;
+        turn = clamp(turn, -TURN * dt, TURN * dt);
+        // No drag, so orbits keep their energy; old worms get a little push each
+        // moment until they wander off.
+        if (t - a.born > a.life) speed *= 1 + 0.05 * dt;
+        speed = clamp(speed, VMIN, VMAX);
+        a.vx = Math.cos(h0 + turn) * speed;
+        a.vy = Math.sin(h0 + turn) * speed;
+        a.x += a.vx * dt; a.y += a.vy * dt;
+      }
+    }
+
+    // The body follows the head like a rope that can only bend so far at each joint,
+    // so it curves gracefully and never folds back on itself.
+    var BEND = 0.32;   // radians per joint
+    function follow(w) {
+      var nodes = w.nodes;
+      nodes[0][0] = w.x; nodes[0][1] = w.y;
+      var sp = Math.sqrt(w.vx * w.vx + w.vy * w.vy) || 1;
+      var px = -w.vx / sp, py = -w.vy / sp;           // "straight back" from the head
+      for (var i = 1; i < nodes.length; i++) {
+        var p = nodes[i - 1], q = nodes[i];
+        var dx = q[0] - p[0], dy = q[1] - p[1], d = Math.sqrt(dx * dx + dy * dy) || 1;
+        dx /= d; dy /= d;
+        var ang = Math.atan2(px * dy - py * dx, px * dx + py * dy);
+        if (ang > BEND || ang < -BEND) {
+          var lim = ang > 0 ? BEND : -BEND, c = Math.cos(lim), s = Math.sin(lim);
+          dx = px * c - py * s; dy = px * s + py * c;
+        }
+        q[0] = p[0] + dx * w.seg;
+        q[1] = p[1] + dy * w.seg;
+        px = dx; py = dy;
+      }
+    }
+
+
+    var pts = [];   // reused every frame
+    // Proximity color. Each joint feels how near the other worms' bodies are and takes
+    // on a little of their color. The result is blurred along the body and eased over
+    // time, so it moves along the worm as soft rings of color rather than flickering
+    // patches.
+    var tgt = [];
+    function tintWorm(w, dt) {
+      var nodes = w.nodes, n = nodes.length, i, j, m, pass;
+      if (!w.tint) { w.tint = []; for (i = 0; i < n; i++) w.tint.push([0, 0, 0, 0]); }
+      for (i = 0; i < n; i++) {
+        if (!tgt[i]) tgt[i] = [0, 0, 0, 0];
+        var best = 0, bc = null, x = nodes[i][0], y = nodes[i][1];
+        for (j = 0; j < worms.length; j++) {
+          var o = worms[j];
+          if (o === w) continue;
+          var range = (w.r + o.r) * 2.8;
+          for (m = 0; m < o.nodes.length; m += 3) {
+            var dx = o.nodes[m][0] - x, dy = o.nodes[m][1] - y, d = Math.sqrt(dx * dx + dy * dy);
+            if (d < range) {
+              var q = 1 - d / range; q = q * q * (3 - 2 * q);     // smoothstep falloff
+              if (q > best) { best = q; bc = colorAt(o.pal, m / (o.nodes.length - 1)); }
+            }
+          }
+        }
+        var T = tgt[i], cur = w.tint[i];
+        if (bc) { T[0] = bc[0]; T[1] = bc[1]; T[2] = bc[2]; }
+        else { T[0] = cur[0]; T[1] = cur[1]; T[2] = cur[2]; }   // fade out in the same color
+        T[3] = best;
+      }
+      // Blur along the body so each tint spreads into a soft band.
+      for (pass = 0; pass < 3; pass++)
+        for (i = 0; i < n; i++) {
+          var A = tgt[Math.max(i - 1, 0)], B = tgt[i], C = tgt[Math.min(i + 1, n - 1)];
+          for (m = 0; m < 4; m++) B[m] = 0.25 * A[m] + 0.5 * B[m] + 0.25 * C[m];
+        }
+      // Ease toward it: color shifts glide in and out over about a second.
+      var e = Math.min(1, 1.2 * dt);
+      for (i = 0; i < n; i++) {
+        var c2 = w.tint[i], T2 = tgt[i];
+        if (c2[3] < 0.01) { c2[0] = T2[0]; c2[1] = T2[1]; c2[2] = T2[2]; }
+        for (m = 0; m < 4; m++) c2[m] += (T2[m] - c2[m]) * e;
+      }
+    }
+
+    var pcol = [], prgb = [], pdist = [], pgrad = [], pwid = [], pux = [], puy = [];
+    var WL = document.createElement("canvas"), WM = document.createElement("canvas");   // a worm's color and shape layers
+    var wl = WL.getContext("2d", CS), wm = WM.getContext("2d", CS);
+    var WHITE = [255, 255, 255]; WHITE.__ok = [1, 0, 0];
+    var DROP = 1.4, BUSH = 0.8;               // droplet shape: higher DROP = fuller body; lower BUSH = bushier tail
+    function drawWorm(w, alpha) {
+      var nodes = w.nodes, n = nodes.length, i, s, c = 0;
+      if (!w.tint) tintWorm(w, 0);
+      // Smooth curve through the nodes (Catmull-Rom).
+      for (i = 0; i < n - 1; i++) {
+        var p0 = nodes[Math.max(i - 1, 0)], p1 = nodes[i], p2 = nodes[i + 1], p3 = nodes[Math.min(i + 2, n - 1)];
+        for (s = 0; s < SUB; s++) {
+          var u = s / SUB, u2 = u * u, u3 = u2 * u;
+          if (!pts[c]) pts[c] = [0, 0, 0];
+          pts[c][0] = 0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * u + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * u2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * u3);
+          pts[c][1] = 0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * u + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * u2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * u3);
+          pts[c][2] = (i + u) / (n - 1);
+          c++;
+        }
+      }
+      if (!pts[c]) pts[c] = [0, 0, 0];
+      pts[c][0] = nodes[n - 1][0]; pts[c][1] = nodes[n - 1][1]; pts[c][2] = 1; c++;
+
+      // Work out the color at every point along the body first...
+      for (i = 0; i < c; i++) {
+        var k0 = pts[i][2], col = colorAt(w.pal, k0);
+        // Blend in the eased proximity tint, interpolated smoothly between joints.
+        var f = k0 * (n - 1), i0 = Math.min(Math.floor(f), n - 1), i1 = Math.min(i0 + 1, n - 1), fr = f - i0;
+        var T0 = w.tint[i0], T1 = w.tint[i1], amt = T0[3] + (T1[3] - T0[3]) * fr;
+        if (amt > 0.001) {
+          // The vivid lift fades in with the tint itself, so a pump starts from nothing
+          // and never draws a line where it begins.
+          var tinted = vivid(mixOK(col, mix(T0, T1, fr), amt * 0.6));
+          col = mixOK(col, tinted, Math.min(1, amt * 5));
+          col = mixOK(col, WHITE, amt * 0.15);
+        }
+        if (!prgb[i]) prgb[i] = [0, 0, 0];
+        toDisp(col, prgb[i]);          // kept in display space, so blends below match exactly
+        pcol[i] = fmt(prgb[i][0], prgb[i][1], prgb[i][2]);
+        // distance along the body from the head
+        if (i === 0) pdist[0] = 0;
+        else { var ddx = pts[i][0] - pts[i - 1][0], ddy = pts[i][1] - pts[i - 1][1]; pdist[i] = pdist[i - 1] + Math.sqrt(ddx * ddx + ddy * ddy); }
+      }
+      function colorAt3(d) {                  // as an [r, g, b] triple, for d inside the body
+        var j = 1; while (j < c - 1 && pdist[j] < d) j++;
+        var span = pdist[j] - pdist[j - 1], q = span > 0 ? Math.min(1, (d - pdist[j - 1]) / span) : 0;
+        var A = prgb[j - 1], B = prgb[j];
+        return [A[0] + (B[0] - A[0]) * q, A[1] + (B[1] - A[1]) * q, A[2] + (B[2] - A[2]) * q];
+      }
+      // The color at any distance along the body (blended between neighboring points).
+      function colorAlong(d) {
+        if (d < 0) {
+          // In front of the head: carry the color's trend on through the rounded front,
+          // so the head shades smoothly instead of being one flat cap of color.
+          var back = colorAt3(-d), H = prgb[0], e = 0.8;
+          return fmt(H[0] + (H[0] - back[0]) * e, H[1] + (H[1] - back[1]) * e, H[2] + (H[2] - back[2]) * e);
+        }
+        if (d >= pdist[c - 1]) return pcol[c - 1];
+        var j = 1; while (j < c - 1 && pdist[j] < d) j++;
+        var span = pdist[j] - pdist[j - 1], q = span > 0 ? (d - pdist[j - 1]) / span : 0;
+        var A = prgb[j - 1], B = prgb[j];
+        return fmt(A[0] + (B[0] - A[0]) * q, A[1] + (B[1] - A[1]) * q, A[2] + (B[2] - A[2]) * q);
+      }
+      // ...then stroke each piece with a gradient from one point's color to the next,
+      // so color flows continuously along the worm with no visible steps. Each piece has
+      // round ends that reach back and forward over its neighbors; its gradient runs on
+      // across those ends using the true colors found that far along the body, so the
+      // ends melt into the body instead of showing as circles (most visible at the head,
+      // where the body is widest).
+      // Then a second pass with flat ends lays the exact color over the inside of the
+      // body, overlapping its neighbors a touch so no hairline shows where they meet.
+      ctx.globalAlpha = alpha;
+      for (i = c - 1; i > 0; i--) {          // tail first, so the head sits on top
+        var a = pts[i], b = pts[i - 1], k = (a[2] + b[2]) / 2;
+        // A droplet: the round head is the widest part and the body narrows all the way
+        // down, the tail stays full and bushy, then curves in to a sharp tip.
+        var lw = Math.max(0.6, 2 * w.r * 1.08 * Math.pow(1 - Math.pow(k, DROP), BUSH));
+        var ux = b[0] - a[0], uy = b[1] - a[1], ul = Math.sqrt(ux * ux + uy * uy);
+        pwid[i] = 0;
+        if (ul < 0.01) continue;
+        ux /= ul; uy /= ul;
+        var hw = lw / 2, L = ul + lw;
+        var g = ctx.createLinearGradient(a[0] - ux * hw, a[1] - uy * hw, b[0] + ux * hw, b[1] + uy * hw);
+        g.addColorStop(0, colorAlong(pdist[i] + hw));
+        g.addColorStop(hw / L, pcol[i]);
+        g.addColorStop((hw + ul) / L, pcol[i - 1]);
+        g.addColorStop(1, colorAlong(pdist[i - 1] - hw));
+        pgrad[i] = g; pwid[i] = lw; pux[i] = ux; puy[i] = uy;
+      }
+      // The worm is drawn on its own small layer, in two parts:
+      //  - the color: flat-ended pieces, a little wider and longer than the body so they
+      //    always overlap (more on tight bends), each shaded by its gradient;
+      //  - the shape: the same pieces with round ends in one solid color, which merge
+      //    into a single perfectly smooth outline.
+      // The color is then trimmed to the shape. Rough piece ends and bend gaps fall
+      // outside the outline and are cut away, and inside it nothing can show as a circle,
+      // a line or a seam, even when a pump sends color racing along the body.
+      var minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
+      for (i = 0; i < c; i++) {
+        if (pts[i][0] < minx) minx = pts[i][0]; if (pts[i][0] > maxx) maxx = pts[i][0];
+        if (pts[i][1] < miny) miny = pts[i][1]; if (pts[i][1] > maxy) maxy = pts[i][1];
+      }
+      var pad = w.r * 1.4 + 4;
+      var bx0 = Math.max(0, Math.floor((minx - pad) * dpr)), by0 = Math.max(0, Math.floor((miny - pad) * dpr));
+      var bx1 = Math.min(cv.width, Math.ceil((maxx + pad) * dpr)), by1 = Math.min(cv.height, Math.ceil((maxy + pad) * dpr));
+      var bw = bx1 - bx0, bh = by1 - by0;
+      if (bw <= 0 || bh <= 0) { ctx.globalAlpha = 1; return; }
+      if (WL.width !== cv.width || WL.height !== cv.height) { WL.width = WM.width = cv.width; WL.height = WM.height = cv.height; }
+      wl.setTransform(1, 0, 0, 1, 0, 0); wl.globalCompositeOperation = "source-over"; wl.clearRect(bx0, by0, bw, bh);
+      wm.setTransform(1, 0, 0, 1, 0, 0); wm.clearRect(bx0, by0, bw, bh);
+      wl.setTransform(dpr, 0, 0, dpr, 0, 0); wm.setTransform(dpr, 0, 0, dpr, 0, 0);
+      wl.lineCap = "butt"; wm.lineCap = "round"; wm.strokeStyle = "#fff";
+      for (i = c - 1; i > 0; i--) {             // tail first, so the head sits on top
+        if (!pwid[i]) continue;
+        var A2 = pts[i], B2 = pts[i - 1], hw2 = pwid[i] / 2;
+        // how sharply the body turns here: overlap more where it does
+        var tn = 0;
+        if (i + 1 < c && pwid[i + 1]) tn = Math.max(tn, 1 - (pux[i] * pux[i + 1] + puy[i] * puy[i + 1]));
+        if (i > 1 && pwid[i - 1]) tn = Math.max(tn, 1 - (pux[i] * pux[i - 1] + puy[i] * puy[i - 1]));
+        var ov = 1 + hw2 * (0.1 + 1.5 * Math.sqrt(2 * tn));
+        var ovF = i === 1 ? hw2 + 1 : ov, ovB = i === c - 1 ? hw2 + 1 : ov;   // reach over the head's dome and the tail's tip
+        wl.strokeStyle = pgrad[i];
+        wl.lineWidth = pwid[i] * 1.25;
+        wl.beginPath();
+        wl.moveTo(A2[0] - pux[i] * ovB, A2[1] - puy[i] * ovB);
+        wl.lineTo(B2[0] + pux[i] * ovF, B2[1] + puy[i] * ovF);
+        wl.stroke();
+        wm.lineWidth = pwid[i];
+        wm.beginPath();
+        wm.moveTo(A2[0], A2[1]);
+        wm.lineTo(B2[0], B2[1]);
+        wm.stroke();
+      }
+      wl.setTransform(1, 0, 0, 1, 0, 0);
+      wl.globalCompositeOperation = "destination-in";
+      wl.drawImage(WM, bx0, by0, bw, bh, bx0, by0, bw, bh);
+      wl.globalCompositeOperation = "source-over";
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(WL, bx0, by0, bw, bh, bx0, by0, bw, bh);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.globalAlpha = 1;
+    }
+
+    function frame() {
+      raf(frame);
+      var t = now();
+      if (t - lastDraw < FRAME_MS) return;     // keep it calm and cheap
+      lastDraw = t;
+      var dt = Math.min((t - last) / 1000, 0.07) * SPEED;
+      if (t - lastMeasure > 2000) { measureBar(); lastMeasure = t; }   // the time's width changes a little
+      last = t;
+      step(dt / 2); step(dt / 2);
+
+      var reach = Math.sqrt(CX * CX + CY * CY);
+      for (var i = worms.length - 1; i >= 0; i--) {
+        var w = worms[i];
+        follow(w);
+        var dx = w.x - CX, dy = w.y - CY;
+        // Flung out? If it's still bound it will swing back in for another pass;
+        // only worms that have truly escaped (or gone very far) are let go.
+        var dd = Math.sqrt(dx * dx + dy * dy), bd2 = barDelta(w.x, w.y);
+        var db = Math.sqrt(bd2[0] * bd2[0] + bd2[1] * bd2[1]);
+        var energy = 0.5 * (w.vx * w.vx + w.vy * w.vy) - GM / Math.sqrt(db * db + EPS * EPS);
+        if (dd > reach * 2.4 || (dd > reach + w.r * 8 && energy > 0)) worms.splice(i, 1);
+      }
+      for (i = 0; i < worms.length; i++) tintWorm(worms[i], dt);
+      // Count who's actually on screen; if the stage is nearly empty, call someone in soon.
+      var onScreen = 0;
+      for (i = 0; i < worms.length; i++)
+        if (worms[i].x > -worms[i].r && worms[i].x < W + worms[i].r &&
+            worms[i].y > -worms[i].r && worms[i].y < H + worms[i].r) onScreen++;
+      if (onScreen < 3 && worms.length < MAX) nextSpawn = Math.min(nextSpawn, t + 1500 / SPEED);
+      if (t > nextSpawn) {
+        if (worms.length < MAX) spawn(false);
+        nextSpawn = t + rand(4000, 9000) * (0.3 + worms.length / MAX) / SPEED;
+      }
+
+      ctx.clearRect(0, 0, W, H);
+      try {
+        for (i = 0; i < worms.length; i++)
+          drawWorm(worms[i], clamp((t - worms[i].born) / 1500, 0, 1));
+        drawGlass();
+      } catch (e) {}
+    }
+
+    // ---- The glass clock ----
+    // The time is a pane of frosted glass in front of the worms, drawn on its own small
+    // canvas at the screen's full sharpness so the digits stay crisp. Through each digit
+    // the worms behind are magnified a little and frosted, their color diffused and
+    // spread through the glass. Soft light runs along the edges, and it takes on the
+    // colors glowing behind it. All the shapes are drawn once (when the minute changes);
+    // each frame only copies a few images, and only while a worm is near. When none is
+    // near, the pane isn't redrawn at all.
+    var G = { key: "", mask: null, face: null, rims: null, buf: null, rbuf: null, tiny: null,
+              x: 0, y: 0, w: 0, h: 0, gd: 1, on: false, idle: false, t0: now() };
+    var canFilter = "filter" in ctx;
+    var gc = document.createElement("canvas"), gx = gc.getContext("2d", CS);
+    gc.style.cssText = "position:fixed;left:0;top:0;z-index:0;pointer-events:none;opacity:0;" +
+                       "-webkit-transition:opacity 2s;transition:opacity 2s";
+    function layer(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+    function buildGlass() {
+      var hm = document.getElementById("hm"), ap = document.getElementById("ap"), tm = document.getElementById("time");
+      if (!hm || !tm || !window.getComputedStyle) return false;
+      var txt = (hm.textContent || "").replace(/ /g, " "), ampm = ap ? ap.textContent || "" : "";
+      if (!/\d/.test(txt)) return false;
+      var fs = parseFloat(window.getComputedStyle(tm).fontSize) || 120;
+      var fontOK = !document.fonts || !document.fonts.check || document.fonts.check("500 " + fs + "px Outfit");
+      // Wait (up to a few seconds) for the clock's own font, so the glass appears in the
+      // same letterforms as the white text and nothing shifts as one fades into the other.
+      if (!fontOK && now() - G.t0 < 4000) return false;
+      var gd = Math.min(window.devicePixelRatio || 1, 2.5);
+      var key = txt + "|" + ampm + "|" + W + "x" + H + "|" + fs + "|" + fontOK + "|" + gd;
+      if (key === G.key) return true;
+      var a = hm.getBoundingClientRect(), b = ap ? ap.getBoundingClientRect() : a;
+      var pad = fs * 0.2;
+      G.x = Math.round(Math.min(a.left, b.left) - pad); G.y = Math.round(a.top - pad);
+      G.w = Math.round(Math.max(a.right, b.right) - G.x + pad); G.h = Math.round(a.height + pad * 2);
+      G.gd = gd;
+      var pw = Math.round(G.w * gd), ph = Math.round(G.h * gd);
+      gc.width = pw; gc.height = ph;
+      gc.style.left = G.x + "px"; gc.style.top = G.y + "px";
+      gc.style.width = G.w + "px"; gc.style.height = G.h + "px";
+      var font = "500 " + fs + "px Outfit, Futura, 'Century Gothic', sans-serif";
+      // Find the exact baseline the page uses (line-height 1: the font's ascent and
+      // descent are centered in a box one em tall), so the glass sits pixel-for-pixel on
+      // top of the white text it replaces.
+      var mc = layer(1, 1).getContext("2d", CS); mc.font = font;
+      var mt = mc.measureText(txt), asc = mt.fontBoundingBoxAscent, desc = mt.fontBoundingBoxDescent;
+      var useBase = asc > 0 && desc >= 0;
+      var baseY = useBase ? a.top + (a.height - (asc + desc)) / 2 + asc : a.top + a.height / 2;
+      function text(c, dx, dy) {    // the time, drawn where the page lays it out
+        c.font = font;
+        if ("letterSpacing" in c) c.letterSpacing = (fs * 0.02) + "px";
+        c.textBaseline = useBase ? "alphabetic" : "middle";
+        var cy = baseY - G.y + dy;
+        c.fillText(txt, a.left - G.x + dx, cy);
+        if (ampm) c.fillText(ampm, b.left - G.x + dx, cy);
+      }
+      function sized(w, h) { var c = layer(w, h), x = c.getContext("2d", CS); x.setTransform(gd, 0, 0, gd, 0, 0); return x; }
+      // The cut-out.
+      var m = sized(pw, ph); m.fillStyle = "#fff"; text(m, 0, 0);
+      // The bevel: a thin band just inside each digit's edge (the digit minus a slightly
+      // shrunken copy of itself), which catches a little light.
+      var er = sized(pw, ph), e = fs * 0.05, k;
+      er.fillStyle = "#fff"; text(er, 0, 0);
+      er.globalCompositeOperation = "destination-in";
+      for (k = 0; k < 12; k++) text(er, Math.cos(k * Math.PI / 6) * e, Math.sin(k * Math.PI / 6) * e);
+      var bv = sized(pw, ph); bv.fillStyle = "#fff"; text(bv, 0, 0);
+      bv.setTransform(1, 0, 0, 1, 0, 0);
+      bv.globalCompositeOperation = "destination-out"; bv.drawImage(er.canvas, 0, 0);
+      // The glass body: a faint fill and a diagonal sheen.
+      var f = sized(pw, ph), o = fs * 0.016;
+      var body = f.createLinearGradient(0, 0, 0, G.h);
+      body.addColorStop(0, "rgba(255,255,255,0.12)"); body.addColorStop(0.45, "rgba(255,255,255,0.04)");
+      body.addColorStop(0.7, "rgba(255,255,255,0.03)"); body.addColorStop(1, "rgba(255,255,255,0.08)");
+      f.fillStyle = body; text(f, 0, 0);
+      f.globalCompositeOperation = "source-atop";
+      var sheen = f.createLinearGradient(0, 0, G.w, G.h);
+      sheen.addColorStop(0.18, "rgba(255,255,255,0)"); sheen.addColorStop(0.3, "rgba(255,255,255,0.12)");
+      sheen.addColorStop(0.36, "rgba(255,255,255,0)"); sheen.addColorStop(0.62, "rgba(255,255,255,0)");
+      sheen.addColorStop(0.7, "rgba(255,255,255,0.08)"); sheen.addColorStop(0.74, "rgba(255,255,255,0)");
+      f.fillStyle = sheen; f.fillRect(0, 0, G.w, G.h);
+      // The edge light, on its own layer so it can be tinted by the colors behind.
+      var rl = sized(pw, ph);
+      function rim(alpha, dx, dy, blur) {   // a crescent of light along one side, kept inside the digit
+        var r = sized(pw, ph);
+        r.fillStyle = "rgba(255,255,255," + alpha + ")"; text(r, 0, 0);
+        r.globalCompositeOperation = "destination-out"; r.fillStyle = "#fff"; text(r, dx, dy);
+        var q = layer(pw, ph).getContext("2d", CS);
+        if (blur && canFilter) q.filter = "blur(" + (blur * gd) + "px)";
+        q.drawImage(r.canvas, 0, 0);
+        q.filter = "none";
+        q.globalCompositeOperation = "destination-in"; q.drawImage(m.canvas, 0, 0);
+        rl.save(); rl.setTransform(1, 0, 0, 1, 0, 0); rl.drawImage(q.canvas, 0, 0); rl.restore();
+      }
+      rim(0.6, o * 0.9, o * 1.3, fs * 0.012);                  // soft light from above
+      rim(0.28, -o * 0.8, -o * 1.0, fs * 0.012);               // soft glow along the bottom
+      rim(0.12, -o * 0.8, o * 0.4, fs * 0.008);                // a hint on the right side
+      rim(0.55, o * 0.18, o * 0.28, 0);                        // a crisp hairline on top, so the glass stays sharp
+      rim(0.22, -o * 0.14, -o * 0.2, 0);                       // and a fainter one below, so every edge reads cleanly
+      rl.save(); rl.setTransform(1, 0, 0, 1, 0, 0); rl.globalAlpha = 0.1; rl.drawImage(bv.canvas, 0, 0); rl.restore();
+      // A very slightly shrunken cut-out for the scene behind, so worms run right up under
+      // the glass edge with no dark seam between them and the glass.
+      var ct = sized(pw, ph), ce = 1.5;
+      ct.fillStyle = "#fff"; text(ct, 0, 0);
+      ct.globalCompositeOperation = "destination-in";
+      for (k = 0; k < 8; k++) text(ct, Math.cos(k * Math.PI / 4) * ce, Math.sin(k * Math.PI / 4) * ce);
+      // A thin band along each digit's edge that takes a deeper shade of the color behind.
+      var te = sized(pw, ph), ee = fs * 0.022;
+      te.fillStyle = "#fff"; text(te, 0, 0);
+      te.globalCompositeOperation = "destination-in";
+      for (k = 0; k < 12; k++) text(te, Math.cos(k * Math.PI / 6) * ee, Math.sin(k * Math.PI / 6) * ee);
+      var eg = sized(pw, ph); eg.fillStyle = "#fff"; text(eg, 0, 0);
+      eg.setTransform(1, 0, 0, 1, 0, 0);
+      eg.globalCompositeOperation = "destination-out"; eg.drawImage(te.canvas, 0, 0);
+      G.cut = ct.canvas; G.edge = eg.canvas;
+      // The resting milky haze inside the glass. It sits beneath the color and the
+      // magnified worm, so it softens the glass without washing out what is behind it.
+      var mk = sized(pw, ph), mg = mk.createLinearGradient(0, 0, 0, G.h);
+      mg.addColorStop(0, "rgba(246,244,255,0.24)"); mg.addColorStop(0.5, "rgba(246,244,255,0.17)"); mg.addColorStop(1, "rgba(246,244,255,0.22)");
+      mk.fillStyle = mg; text(mk, 0, 0);
+      G.milk = mk.canvas;
+      G.mask = m.canvas; G.face = f.canvas; G.rims = rl.canvas;
+      G.buf = layer(pw, ph); G.rbuf = layer(pw, ph); G.ebuf = layer(pw, ph);
+      // The edge light gathers color from much further out than the frost does: the
+      // worms are bright, so their glow reaches the rims before it reaches the glass.
+      G.wide = layer(Math.max(8, Math.round((G.w + G.h * 3.2) * dpr / 8)), Math.max(8, Math.round(G.h * 4.2 * dpr / 8)));
+      G.tiny = layer(Math.max(8, Math.round((G.w + G.h * 1.4) * dpr / 4)), Math.max(8, Math.round(G.h * 2.4 * dpr / 4)));
+      G.key = key; G.idle = false;
+      return true;
+    }
+
+    function wormBehindGlass() {
+      for (var i = 0; i < worms.length; i++) {
+        var w = worms[i], m = w.r * 1.2 + G.h * 1.6, nodes = w.nodes;
+        for (var k = 0; k < nodes.length; k += 2)
+          if (nodes[k][0] > G.x - m && nodes[k][0] < G.x + G.w + m && nodes[k][1] > G.y - m && nodes[k][1] < G.y + G.h + m) return true;
+      }
+      return false;
+    }
+
+    // The glass remembers color, patch by patch, like light caught in frosted glass.
+    // While a worm glows through, its diffused color is written into the newest of a few
+    // short "generations" and paints over the same spot in older ones, so a new worm
+    // always reads clearly over whatever lingers. Each generation then ages on its own
+    // clock from the last moment it took in color: it holds at full color for a moment,
+    // then fades on one smooth curve back into the glass's resting milky haze, blurring
+    // wider as it goes so it melts into its surroundings, and is thrown away.
+    // Color is stored strongly and never re-blurred in place; the fade and the blur are
+    // applied only when drawing. So faint color keeps its true hue all the way out,
+    // with no banding or tinted ripples.
+    var HOLD = 2500, LINGER = 11000;
+    var FOLLOW = 0.4, GEN = 900;
+    function fadeOf(age) {                              // 1 → 0 over the linger, no corners
+      var r = ramp(age, HOLD, LINGER);
+      return 0.5 + 0.5 * Math.cos(Math.PI * Math.pow(r, 0.8));
+    }
+    function ramp(age, a, b) { return age < a ? 0 : age > b ? 1 : (age - a) / (b - a); }
+    function ease(r) { return r * r * (3 - 2 * r); }
+    // Reuse a layer; if the size changed (the minute ticked over), carry its content across.
+    function keep(c, w, h) {
+      if (c && c.width === w && c.height === h) return c;
+      var n = layer(w, h);
+      if (c && c.width && c.height) { var k = n.getContext("2d", CS); k.imageSmoothingEnabled = true; k.drawImage(c, 0, 0, w, h); }
+      return n;
+    }
+    function wipe(k, w, h) { k.globalAlpha = 1; k.globalCompositeOperation = "source-over"; k.filter = "none"; k.clearRect(0, 0, w, h); }
+    function Memory() { this.gens = []; }
+    Memory.prototype.fit = function (w, h) {
+      this.w = w; this.h = h;
+      for (var i = 0; i < this.gens.length; i++) this.gens[i].c = keep(this.gens[i].c, w, h);
+      this.m = keep(this.m, w, h); this.f = keep(this.f, w, h);
+      this.col = keep(this.col, w, h);
+    };
+    // newest = newest * (1 - FOLLOW * m) + fresh * m * FOLLOW, older *= (1 - FOLLOW * m),
+    // with m ~ 1 wherever fresh color is.
+    Memory.prototype.absorb = function (fresh, t) {
+      var w = this.w, h = this.h, g = this.gens[this.gens.length - 1];
+      if (!g || t - g.born > GEN) { g = { c: layer(w, h), born: t, last: t }; this.gens.push(g); }
+      g.last = t;
+      var km = this.m.getContext("2d", CS), kf = this.f.getContext("2d", CS);
+      wipe(km, w, h);
+      for (var i = 0; i < 4; i++) km.drawImage(fresh, 0, 0);          // where color is (alpha boosted)
+      wipe(kf, w, h);
+      if (canFilter) kf.filter = "saturate(1.5) brightness(1.15)"; // stored vivid and strong, so it stays lively
+      for (i = 0; i < 3; i++) kf.drawImage(fresh, 0, 0);          // and faint color keeps its true hue
+      kf.filter = "none";
+      kf.globalCompositeOperation = "destination-in"; kf.drawImage(this.m, 0, 0);
+      kf.globalCompositeOperation = "source-over";
+      for (i = 0; i < this.gens.length; i++) {
+        var k = this.gens[i].c.getContext("2d", CS);
+        k.globalAlpha = FOLLOW;
+        k.globalCompositeOperation = "destination-out"; k.drawImage(this.m, 0, 0);
+        if (this.gens[i] === g) { k.globalCompositeOperation = "lighter"; k.drawImage(this.f, 0, 0); }
+        k.globalCompositeOperation = "source-over"; k.globalAlpha = 1;
+      }
+    };
+    // Flatten into the color seen now: each generation faded by its age and blurred
+    // wider the older it is (sized to the layer, so it looks the same on any screen).
+    Memory.prototype.compose = function (t) {
+      var w = this.w, h = this.h, kc = this.col.getContext("2d", CS);
+      wipe(kc, w, h);
+      for (var i = this.gens.length - 1; i >= 0; i--) if (t - this.gens[i].last > LINGER) this.gens.splice(i, 1);
+      for (i = 0; i < this.gens.length; i++) {
+        var a = t - this.gens[i].last, r = ramp(a, 0, LINGER);
+        if (canFilter) kc.filter = "blur(" + (h * (0.01 + 0.11 * Math.pow(r, 1.5))).toFixed(2) + "px)";
+        kc.globalAlpha = fadeOf(a);
+        kc.drawImage(this.gens[i].c, 0, 0);
+      }
+      kc.filter = "none"; kc.globalAlpha = 1;
+      return this.col;
+    };
+    function glow(c, mem, X, Y, Wd, Ht, times) {        // the memory, stretched over c
+      c.globalAlpha = c.__a == null ? 1 : c.__a;
+      for (var i = 0; i < times; i++) c.drawImage(mem, 0, 0, mem.width, mem.height, X, Y, Wd, Ht);
+    }
+
+    function drawGlass() {
+      if (!buildGlass()) return;
+      var pw = gc.width, ph = gc.height, gd = G.gd, t = now();
+      var near = wormBehindGlass();
+      if (near) G.lastNear = t;
+      if (!G.memT) { G.memT = new Memory(); G.memW = new Memory(); }
+      var fading = G.memT.gens.length > 0 || G.memW.gens.length > 0;   // color still on the glass
+      if (!near && !fading && G.idle) return;          // nothing changing: leave the pane as it is
+      var tw = G.tiny.width, th = G.tiny.height, ww = G.wide.width, wh = G.wide.height;
+      G.memT.fit(tw, th); G.memW.fit(ww, wh);
+      var mag = 1.12, cx = (G.x + G.w / 2) * dpr, cy = (G.y + G.h / 2) * dpr;
+      var sp = G.h * 0.7, far = G.h * 1.6;               // how far around the time color is gathered (css px)
+      if (near) {
+        // Diffused color for the frost: the magnified scene and its surroundings, drawn
+        // at quarter size through a real blur.
+        var tn = G.tiny.getContext("2d", CS), sw = (G.w + sp * 2) / mag * dpr, shh = (G.h + sp * 2) / mag * dpr;
+        tn.clearRect(0, 0, tw, th);
+        if (canFilter) tn.filter = "blur(" + Math.max(2, th * 0.09).toFixed(1) + "px)";
+        tn.drawImage(cv, cx - sw / 2, cy - shh / 2, sw, shh, 0, 0, tw, th);
+        if (canFilter) tn.filter = "none";
+        // A much wider, softer glow for the edge light: the worms are bright, so their
+        // light reaches the rims from further out than it reaches the frost.
+        var wd = G.wide.getContext("2d", CS);
+        wd.clearRect(0, 0, ww, wh);
+        if (canFilter) wd.filter = "blur(" + Math.max(2, wh * 0.08).toFixed(1) + "px)";
+        wd.drawImage(cv, (G.x - far) * dpr, (G.y - far) * dpr, (G.w + far * 2) * dpr, (G.h + far * 2) * dpr, 0, 0, ww, wh);
+        if (canFilter) wd.filter = "none";
+      }
+      if (near) { G.memT.absorb(G.tiny, t); G.memW.absorb(G.wide, t); }
+      var colT = G.memT.compose(t), colW = G.memW.compose(t);
+
+      var b = G.buf.getContext("2d", CS), rb = G.rbuf.getContext("2d", CS);
+      var dX = -sp * gd, dY = -sp * gd, dW = (G.w + sp * 2) * gd, dH = (G.h + sp * 2) * gd;
+      var fX = -far * gd, fY = -far * gd, fW = (G.w + far * 2) * gd, fH = (G.h + far * 2) * gd;
+      gx.setTransform(1, 0, 0, 1, 0, 0);
+      gx.clearRect(0, 0, pw, ph);
+      // Inside the digits: the remembered, diffused color...
+      b.globalCompositeOperation = "source-over";
+      b.globalAlpha = 1;
+      b.clearRect(0, 0, pw, ph);
+      b.imageSmoothingEnabled = true;
+      if ("imageSmoothingQuality" in b) b.imageSmoothingQuality = "high";
+      // The glass's resting milky haze, then the remembered color over it (which fades
+      // back into the haze), then the color glowing through right now.
+      b.globalAlpha = 1;
+      b.drawImage(G.milk, 0, 0);
+      // Where color lingers, the haze gives way to it, so the color glows clear and
+      // saturated against the dark instead of turning pastel.
+      b.globalCompositeOperation = "destination-out";
+      b.__a = 0.8;
+      glow(b, colT, dX, dY, dW, dH, 1);
+      b.globalCompositeOperation = "source-over";
+      b.__a = 1;
+      glow(b, colT, dX, dY, dW, dH, 1);
+      b.__a = 0.45;
+      glow(b, colT, dX, dY, dW, dH, 1);
+      if (near) {
+        b.__a = 0.5;
+        glow(b, G.tiny, dX, dY, dW, dH, 1);
+      }
+      b.globalAlpha = 1;
+      if (near) {
+        // ...and, while a worm is there, the worm itself, magnified.
+        var mw = G.w / mag * dpr, mh = G.h / mag * dpr;
+        // Vivid: stronger, a little more saturated and brighter than the worm outside,
+        // the way color seems to glow when seen through a lens.
+        // The magnified worm comes first: fully opaque over the haze and the lingering
+        // color, so it reads clearly through the glass.
+        b.globalAlpha = 1;
+        if (canFilter) b.filter = "saturate(1.4) brightness(1.1)";
+        b.drawImage(cv, cx - mw / 2, cy - mh / 2, mw, mh, 0, 0, pw, ph);
+        if (canFilter) b.filter = "none";
+        // A thin veil of the glass's milkiness over it: the digit still reads as a pane
+        // of glass in front of the worm, while the color stays vivid.
+        b.globalAlpha = 0.45;
+        b.drawImage(G.milk, 0, 0);
+        b.globalAlpha = 1;
+        // Behind the digits, the plain scene gives way to the view through the glass.
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.drawImage(G.cut, G.x * dpr, G.y * dpr, G.w * dpr, G.h * dpr);
+        ctx.restore();
+      }
+      b.globalCompositeOperation = "destination-in";
+      b.drawImage(G.mask, 0, 0);
+      gx.drawImage(G.buf, 0, 0);
+      // Along the edge, the glass shows a deeper shade of the color behind it (like the
+      // thicker rim of a lens), never black: where nothing glows, there's no band at all.
+      var eb = G.ebuf.getContext("2d", CS);
+      eb.globalCompositeOperation = "source-over";
+      eb.globalAlpha = 1;
+      eb.clearRect(0, 0, pw, ph);
+      eb.__a = 0.85;
+      glow(eb, colT, dX, dY, dW, dH, 2);
+      eb.globalAlpha = 1;
+      eb.globalCompositeOperation = "destination-in";
+      eb.drawImage(G.edge, 0, 0);
+      eb.globalCompositeOperation = "source-atop";
+      eb.fillStyle = "rgba(20,0,40,0.42)";               // deepen it, with a hint of violet rather than gray
+      eb.fillRect(0, 0, pw, ph);
+      eb.globalCompositeOperation = "source-over";
+      gx.drawImage(G.ebuf, 0, 0);
+      gx.drawImage(G.face, 0, 0);
+      // The edge light, tinted by the remembered far glow with the close color on top.
+      rb.globalCompositeOperation = "source-over";
+      rb.globalAlpha = 1;
+      rb.clearRect(0, 0, pw, ph);
+      rb.drawImage(G.rims, 0, 0);
+      rb.globalCompositeOperation = "source-atop";
+      rb.__a = 0.8;
+      glow(rb, colW, fX, fY, fW, fH, 2);
+      rb.__a = 0.5;
+      glow(rb, colT, dX, dY, dW, dH, 1);
+      rb.globalAlpha = 1;
+      gx.drawImage(G.rbuf, 0, 0);
+      G.idle = !near && !fading;
+      if (!G.on) {
+        G.on = true;
+        document.documentElement.className += " glass";
+        gc.style.opacity = "1";
+      }
+    }
+
+    var resizeTimer = null;
+    function onResize() {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        var ox = CX, oy = CY;
+        setup();
+        var sx = CX - ox, sy = CY - oy;
+        for (var i = 0; i < worms.length; i++) {
+          var w = worms[i];
+          w.x += sx; w.y += sy;
+          for (var k = 0; k < w.nodes.length; k++) { w.nodes[k][0] += sx; w.nodes[k][1] += sy; }
+        }
+      }, 200);
+    }
+
+    function begin() {
+      document.body.insertBefore(cv, document.body.firstChild);
+      document.body.insertBefore(gc, cv.nextSibling);
+      setup();
+      last = lastDraw = now();
+      spawn(true, 0); spawn(true, 1); spawn(true, 2); spawn(true, 3);
+      nextSpawn = last + 8000 / SPEED;
+      raf(frame);
+      setTimeout(function () { cv.style.opacity = "1"; }, 50);
+      if (window.addEventListener) window.addEventListener("resize", onResize, false);
+    }
+
+    if (document.readyState === "complete") begin();
+    else if (window.addEventListener) window.addEventListener("load", begin, false);
+  })();
+</script>
+</body>
+</html>
