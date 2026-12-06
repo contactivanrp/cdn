@@ -513,7 +513,10 @@
       }
     }
 
-    var pcol = [];
+    var pcol = [], prgb = [], pdist = [], pgrad = [], pwid = [], pux = [], puy = [];
+    var WL = document.createElement("canvas"), WM = document.createElement("canvas");   // a worm's colour and shape layers
+    var wl = WL.getContext("2d"), wm = WM.getContext("2d");
+    var DROP = 1.4, BUSH = 0.8;               // droplet shape: higher DROP = fuller body; lower BUSH = bushier tail
     function drawWorm(w, alpha) {
       var nodes = w.nodes, n = nodes.length, i, s, c = 0;
       if (!w.tint) tintWorm(w, 0);
@@ -538,27 +541,118 @@
         // Blend in the eased proximity tint, interpolated smoothly between joints.
         var f = k0 * (n - 1), i0 = Math.min(Math.floor(f), n - 1), i1 = Math.min(i0 + 1, n - 1), fr = f - i0;
         var T0 = w.tint[i0], T1 = w.tint[i1], amt = T0[3] + (T1[3] - T0[3]) * fr;
-        if (amt > 0.004) {
-          col = vivid(mix(col, mix(T0, T1, fr), amt * 0.6));
+        if (amt > 0.001) {
+          // The vivid lift fades in with the tint itself, so a pump starts from nothing
+          // and never draws a line where it begins.
+          var tinted = vivid(mix(col, mix(T0, T1, fr), amt * 0.6));
+          col = mix(col, tinted, Math.min(1, amt * 5));
           col = mix(col, [255, 255, 255], amt * 0.15);
         }
-        if (!pcol[i]) pcol[i] = "";
+        if (!prgb[i]) prgb[i] = [0, 0, 0];
+        prgb[i][0] = col[0]; prgb[i][1] = col[1]; prgb[i][2] = col[2];
         pcol[i] = "rgb(" + (col[0] | 0) + "," + (col[1] | 0) + "," + (col[2] | 0) + ")";
+        // distance along the body from the head
+        if (i === 0) pdist[0] = 0;
+        else { var ddx = pts[i][0] - pts[i - 1][0], ddy = pts[i][1] - pts[i - 1][1]; pdist[i] = pdist[i - 1] + Math.sqrt(ddx * ddx + ddy * ddy); }
+      }
+      function clampC(v) { return v < 0 ? 0 : v > 255 ? 255 : v | 0; }
+      function colourAt3(d) {                  // as an [r, g, b] triple, for d inside the body
+        var j = 1; while (j < c - 1 && pdist[j] < d) j++;
+        var span = pdist[j] - pdist[j - 1], q = span > 0 ? Math.min(1, (d - pdist[j - 1]) / span) : 0;
+        var A = prgb[j - 1], B = prgb[j];
+        return [A[0] + (B[0] - A[0]) * q, A[1] + (B[1] - A[1]) * q, A[2] + (B[2] - A[2]) * q];
+      }
+      // The colour at any distance along the body (blended between neighbouring points).
+      function colourAlong(d) {
+        if (d < 0) {
+          // In front of the head: carry the colour's trend on through the rounded front,
+          // so the head shades smoothly instead of being one flat cap of colour.
+          var back = colourAt3(-d), H = prgb[0], e = 0.8;
+          return "rgb(" + clampC(H[0] + (H[0] - back[0]) * e) + "," + clampC(H[1] + (H[1] - back[1]) * e) + "," + clampC(H[2] + (H[2] - back[2]) * e) + ")";
+        }
+        if (d >= pdist[c - 1]) return pcol[c - 1];
+        var j = 1; while (j < c - 1 && pdist[j] < d) j++;
+        var span = pdist[j] - pdist[j - 1], q = span > 0 ? (d - pdist[j - 1]) / span : 0;
+        var A = prgb[j - 1], B = prgb[j];
+        return "rgb(" + ((A[0] + (B[0] - A[0]) * q) | 0) + "," + ((A[1] + (B[1] - A[1]) * q) | 0) + "," + ((A[2] + (B[2] - A[2]) * q) | 0) + ")";
       }
       // ...then stroke each piece with a gradient from one point's colour to the next,
-      // so colour flows continuously along the worm with no visible steps.
+      // so colour flows continuously along the worm with no visible steps. Each piece has
+      // round ends that reach back and forward over its neighbours; its gradient runs on
+      // across those ends using the true colours found that far along the body, so the
+      // ends melt into the body instead of showing as circles (most visible at the head,
+      // where the body is widest).
+      // Then a second pass with flat ends lays the exact colour over the inside of the
+      // body, overlapping its neighbours a touch so no hairline shows where they meet.
       ctx.globalAlpha = alpha;
       for (i = c - 1; i > 0; i--) {          // tail first, so the head sits on top
         var a = pts[i], b = pts[i - 1], k = (a[2] + b[2]) / 2;
-        var g = ctx.createLinearGradient(a[0], a[1], b[0], b[1]);
-        g.addColorStop(0, pcol[i]); g.addColorStop(1, pcol[i - 1]);
-        ctx.strokeStyle = g;
-        ctx.lineWidth = 2 * w.r * (1 - 0.45 * Math.pow(k, 1.5));
-        ctx.beginPath();
-        ctx.moveTo(a[0], a[1]);
-        ctx.lineTo(b[0], b[1]);
-        ctx.stroke();
+        // A droplet: the round head is the widest part and the body narrows all the way
+        // down, the tail stays full and bushy, then curves in to a sharp tip.
+        var lw = Math.max(0.6, 2 * w.r * 1.08 * Math.pow(1 - Math.pow(k, DROP), BUSH));
+        var ux = b[0] - a[0], uy = b[1] - a[1], ul = Math.sqrt(ux * ux + uy * uy);
+        pwid[i] = 0;
+        if (ul < 0.01) continue;
+        ux /= ul; uy /= ul;
+        var hw = lw / 2, L = ul + lw;
+        var g = ctx.createLinearGradient(a[0] - ux * hw, a[1] - uy * hw, b[0] + ux * hw, b[1] + uy * hw);
+        g.addColorStop(0, colourAlong(pdist[i] + hw));
+        g.addColorStop(hw / L, pcol[i]);
+        g.addColorStop((hw + ul) / L, pcol[i - 1]);
+        g.addColorStop(1, colourAlong(pdist[i - 1] - hw));
+        pgrad[i] = g; pwid[i] = lw; pux[i] = ux; puy[i] = uy;
       }
+      // The worm is drawn on its own small layer, in two parts:
+      //  - the colour: flat-ended pieces, a little wider and longer than the body so they
+      //    always overlap (more on tight bends), each shaded by its gradient;
+      //  - the shape: the same pieces with round ends in one solid colour, which merge
+      //    into a single perfectly smooth outline.
+      // The colour is then trimmed to the shape. Rough piece ends and bend gaps fall
+      // outside the outline and are cut away, and inside it nothing can show as a circle,
+      // a line or a seam, even when a pump sends colour racing along the body.
+      var minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
+      for (i = 0; i < c; i++) {
+        if (pts[i][0] < minx) minx = pts[i][0]; if (pts[i][0] > maxx) maxx = pts[i][0];
+        if (pts[i][1] < miny) miny = pts[i][1]; if (pts[i][1] > maxy) maxy = pts[i][1];
+      }
+      var pad = w.r * 1.4 + 4;
+      var bx0 = Math.max(0, Math.floor((minx - pad) * dpr)), by0 = Math.max(0, Math.floor((miny - pad) * dpr));
+      var bx1 = Math.min(cv.width, Math.ceil((maxx + pad) * dpr)), by1 = Math.min(cv.height, Math.ceil((maxy + pad) * dpr));
+      var bw = bx1 - bx0, bh = by1 - by0;
+      if (bw <= 0 || bh <= 0) { ctx.globalAlpha = 1; return; }
+      if (WL.width !== cv.width || WL.height !== cv.height) { WL.width = WM.width = cv.width; WL.height = WM.height = cv.height; }
+      wl.setTransform(1, 0, 0, 1, 0, 0); wl.globalCompositeOperation = "source-over"; wl.clearRect(bx0, by0, bw, bh);
+      wm.setTransform(1, 0, 0, 1, 0, 0); wm.clearRect(bx0, by0, bw, bh);
+      wl.setTransform(dpr, 0, 0, dpr, 0, 0); wm.setTransform(dpr, 0, 0, dpr, 0, 0);
+      wl.lineCap = "butt"; wm.lineCap = "round"; wm.strokeStyle = "#fff";
+      for (i = c - 1; i > 0; i--) {             // tail first, so the head sits on top
+        if (!pwid[i]) continue;
+        var A2 = pts[i], B2 = pts[i - 1], hw2 = pwid[i] / 2;
+        // how sharply the body turns here: overlap more where it does
+        var tn = 0;
+        if (i + 1 < c && pwid[i + 1]) tn = Math.max(tn, 1 - (pux[i] * pux[i + 1] + puy[i] * puy[i + 1]));
+        if (i > 1 && pwid[i - 1]) tn = Math.max(tn, 1 - (pux[i] * pux[i - 1] + puy[i] * puy[i - 1]));
+        var ov = 1 + hw2 * (0.1 + 1.5 * Math.sqrt(2 * tn));
+        var ovF = i === 1 ? hw2 + 1 : ov, ovB = i === c - 1 ? hw2 + 1 : ov;   // reach over the head's dome and the tail's tip
+        wl.strokeStyle = pgrad[i];
+        wl.lineWidth = pwid[i] * 1.25;
+        wl.beginPath();
+        wl.moveTo(A2[0] - pux[i] * ovB, A2[1] - puy[i] * ovB);
+        wl.lineTo(B2[0] + pux[i] * ovF, B2[1] + puy[i] * ovF);
+        wl.stroke();
+        wm.lineWidth = pwid[i];
+        wm.beginPath();
+        wm.moveTo(A2[0], A2[1]);
+        wm.lineTo(B2[0], B2[1]);
+        wm.stroke();
+      }
+      wl.setTransform(1, 0, 0, 1, 0, 0);
+      wl.globalCompositeOperation = "destination-in";
+      wl.drawImage(WM, bx0, by0, bw, bh, bx0, by0, bw, bh);
+      wl.globalCompositeOperation = "source-over";
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(WL, bx0, by0, bw, bh, bx0, by0, bw, bh);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.globalAlpha = 1;
     }
 
