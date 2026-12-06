@@ -6,7 +6,7 @@
 <!-- Black from the very first paint: browser bar/UI color, dark canvas, no white flash. -->
 <meta name="theme-color" content="#000000">
 <meta name="color-scheme" content="dark">
-<title>Aster</title>
+<title>Clock</title>
 <!-- Outfit Medium (500) from Google Fonts; old browsers are served a TTF they can read. -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Outfit:500">
 <style>
@@ -44,8 +44,30 @@
   #ap {
     margin-left: 0.12em;
   }
-  /* Plain opaque white text, rendered by the browser. */
+  /* Native, glyph-clipped background blur. The HTML text stays sharp. */
   #hm, #ap { color: #fff; }
+  #clock-frost {
+    display: none;
+    position: fixed;
+    z-index: 1;
+    pointer-events: none;
+    background: transparent;
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+    -webkit-clip-path: url(#clock-glyph-clip);
+    clip-path: url(#clock-glyph-clip);
+  }
+  .frost-on #wrap { z-index: 2; }
+  .frost-on #clock-frost { display: block; }
+  .frost-on #hm, .frost-on #ap { color: rgba(255,255,255,0.24); }
+  #clock-baseline {
+    display: inline-block;
+    width: 0;
+    height: 0;
+    padding: 0;
+    margin: 0;
+    vertical-align: baseline;
+  }
   /* Orbits layer: a full-screen canvas behind the clock. */
   #orbits {
     position: fixed;
@@ -851,6 +873,75 @@
 
     if (document.readyState === "complete") begin();
     else if (window.addEventListener) window.addEventListener("load", begin, false);
+  })();
+</script>
+<script>
+  // Only the CSS backdrop filter renders per frame. The vector clip is refreshed
+  // on a minute change, resize or font load, never in the worm animation loop.
+  (function () {
+    if (/Kindle|Silk|Kobo|Nook/i.test(navigator.userAgent || "")) return;
+    if (!window.CSS || !CSS.supports || !window.MutationObserver) return;
+    if (!(CSS.supports("backdrop-filter", "blur(8px)") ||
+          CSS.supports("-webkit-backdrop-filter", "blur(8px)"))) return;
+    if (!(CSS.supports("clip-path", "url(#clock-glyph-clip)") ||
+          CSS.supports("-webkit-clip-path", "url(#clock-glyph-clip)"))) return;
+    var ns = "http://www.w3.org/2000/svg";
+    var time = document.getElementById("time");
+    var hm = document.getElementById("hm"), ap = document.getElementById("ap");
+    var baseline = document.createElement("span");
+    baseline.id = "clock-baseline";
+    baseline.setAttribute("aria-hidden", "true");
+    time.appendChild(baseline);
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", "0"); svg.setAttribute("height", "0");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.cssText = "position:absolute;left:0;top:0;pointer-events:none";
+    var defs = document.createElementNS(ns, "defs");
+    var clip = document.createElementNS(ns, "clipPath");
+    clip.setAttribute("id", "clock-glyph-clip");
+    clip.setAttribute("clipPathUnits", "userSpaceOnUse");
+    var glyphs = [document.createElementNS(ns, "text"), document.createElementNS(ns, "text")];
+    clip.appendChild(glyphs[0]); clip.appendChild(glyphs[1]);
+    defs.appendChild(clip); svg.appendChild(defs); document.body.appendChild(svg);
+    var layer = document.createElement("div");
+    layer.id = "clock-frost"; layer.setAttribute("aria-hidden", "true");
+    document.body.insertBefore(layer, document.getElementById("wrap"));
+    var pending = false;
+    function update() {
+      pending = false;
+      var a = hm.getBoundingClientRect(), b = ap.getBoundingClientRect();
+      if (!a.width || !b.width) return;
+      var y = baseline.getBoundingClientRect().top;
+      var x0 = Math.floor(Math.min(a.left, b.left)) - 8;
+      var y0 = Math.floor(Math.min(a.top, b.top)) - 8;
+      var x1 = Math.ceil(Math.max(a.right, b.right)) + 8;
+      var y1 = Math.ceil(Math.max(a.bottom, b.bottom)) + 8;
+      layer.style.left = x0 + "px"; layer.style.top = y0 + "px";
+      layer.style.width = (x1 - x0) + "px"; layer.style.height = (y1 - y0) + "px";
+      var spans = [hm, ap], rects = [a, b];
+      for (var i = 0; i < 2; i++) {
+        var st = window.getComputedStyle(spans[i]), g = glyphs[i];
+        g.setAttribute("x", rects[i].left - x0);
+        g.setAttribute("y", y - y0);
+        g.style.fontFamily = st.fontFamily;
+        g.style.fontSize = st.fontSize;
+        g.style.fontWeight = st.fontWeight;
+        g.style.letterSpacing = st.letterSpacing;
+        g.textContent = spans[i].textContent;
+      }
+      document.documentElement.classList.add("frost-on");
+    }
+    function schedule() {
+      if (pending) return;
+      pending = true;
+      (window.requestAnimationFrame || function (f) { setTimeout(f, 16); })(update);
+    }
+    var observer = new MutationObserver(schedule);
+    observer.observe(hm, {childList:true, characterData:true, subtree:true});
+    observer.observe(ap, {childList:true, characterData:true, subtree:true});
+    window.addEventListener("resize", schedule, false);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
+    schedule();
   })();
 </script>
 </body>
