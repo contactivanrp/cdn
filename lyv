@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html style="background:#000;color:#fff">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<!-- Black from the very first paint: browser bar/UI colour, dark canvas, no white flash. -->
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<title>Clock</title>
+<!-- Outfit Medium (500) from Google Fonts; old browsers are served a TTF they can read. -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Outfit:500">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: #000;
+    color: #fff;
+    overflow: hidden;
+    -webkit-tap-highlight-color: rgba(0,0,0,0); /* no grey flash on tap */
+    -webkit-user-select: none;
+  }
+  /* display:table centering works on the oldest Kindle WebKit (no flexbox needed) */
+  #wrap {
+    display: table;
+    width: 100%;
+    height: 100%;
+  }
+  #time {
+    display: table-cell;
+    vertical-align: middle;
+    text-align: center;
+    font-family: "Outfit", "Futura", "Century Gothic", sans-serif;
+    font-weight: 500;
+    font-size: 120px; /* replaced by JS based on screen width */
+    letter-spacing: 0.02em;
+    line-height: 1;
+  }
+  /* Narrow gap before AM/PM, like macOS — about half a normal space.
+     Done with margin instead of a special space character so no font can render it as a box. */
+  #ap {
+    margin-left: 0.12em;
+  }
+</style>
+</head>
+<body style="background:#000;color:#fff">
+<div id="wrap"><div id="time"><span id="hm">&nbsp;</span><span id="ap"></span></div></div>
+<script>
+  // ES5 only — the old Kindle "Experimental Browser" is an ancient WebKit.
+  var el = document.getElementById("time");
+  var hmEl = document.getElementById("hm");
+  var apEl = document.getElementById("ap");
+  var root = document.documentElement;
+  var shown = "";
+  var timer = null;
+
+  function format(d) {
+    var h = d.getHours();
+    var m = d.getMinutes();
+    var ampm = h < 12 ? "AM" : "PM";
+    h = h % 12;
+    if (h === 0) h = 12;
+    return [h + ":" + (m < 10 ? "0" : "") + m, ampm];
+  }
+
+  function size() {
+    var w = window.innerWidth || document.documentElement.clientWidth;
+    var h = window.innerHeight || document.documentElement.clientHeight;
+    // Fit "12:00PM" comfortably across the width, but never taller than the screen allows.
+    el.style.fontSize = Math.floor(Math.min(w * 0.19, h * 0.6)) + "px";
+  }
+
+  // ---- Accurate time ----
+  // offset corrects a device clock that has drifted (see syncTime below). Normally 0.
+  var offset = 0;
+  function nowMs() { return new Date().getTime() + offset; }
+
+  function tick() {
+    var ms = nowMs();
+    var now = new Date(ms);
+    var parts = format(now);
+    var s = parts[0] + parts[1];
+    // Only touch the DOM when the text actually changes → one e-ink redraw per minute.
+    if (s !== shown) {
+      hmEl.innerHTML = parts[0];
+      apEl.innerHTML = parts[1];
+      shown = s;
+    }
+    // Re-aim at the next minute boundary every time, so timer drift never accumulates.
+    // +50ms lands safely after :00. If a timer fires early anyway, the minute hasn't
+    // changed yet, nothing is redrawn, and it simply re-aims at the same boundary.
+    var delay = 60000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50;
+    clearTimeout(timer);
+    timer = setTimeout(tick, delay);
+  }
+
+  // Safety net: timers can be paused by device sleep, delayed by a busy browser, or
+  // thrown off when the system clock is adjusted. Every 10s, do a cheap check (no
+  // drawing) and catch up immediately if the minute on screen is wrong.
+  setInterval(function () {
+    var parts = format(new Date(nowMs()));
+    if (parts[0] + parts[1] !== shown) tick();
+  }, 10000);
+
+  // Clock correction: old Kindles' clocks can drift by minutes. When the page is served
+  // over http(s), compare against the web server's clock (the Date header) on load and
+  // then hourly. Only corrects when the device is off by more than 2s, so a good clock
+  // is left alone.
+  function syncTime() {
+    if (!/^https?:$/.test(location.protocol) || !window.XMLHttpRequest) return;
+    var x = new XMLHttpRequest();
+    var t0 = new Date().getTime();
+    try {
+      x.open("HEAD", location.pathname + "?t=" + t0, true);
+      x.setRequestHeader("Cache-Control", "no-cache");
+    } catch (e) { return; }
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) return;
+      var t1 = new Date().getTime();
+      var h = x.getResponseHeader("Date");
+      var server = h ? Date.parse(h) : NaN;
+      if (isNaN(server) || t1 - t0 > 3000) return; // no header, or too slow to trust
+      // The header only has whole seconds, so assume the middle of that second,
+      // and assume it was stamped halfway through the round trip.
+      var est = server + 500 - (t0 + t1) / 2;
+      var newOffset = Math.abs(est) > 2000 ? est : 0;
+      if (Math.abs(newOffset - offset) > 500) { offset = newOffset; tick(); }
+    };
+    try { x.send(null); } catch (e) {}
+  }
+  syncTime();
+  setInterval(syncTime, 3600000);
+
+  // A tap asks for full screen (browsers only allow this from a tap).
+  // Uses whichever version the browser has; silently does nothing if it has none.
+  function goFullscreen() {
+    var fsEl = document.fullscreenElement || document.webkitFullscreenElement ||
+               document.webkitCurrentFullScreenElement || document.mozFullScreenElement;
+    if (fsEl) return;
+    var req = root.requestFullscreen || root.webkitRequestFullscreen ||
+              root.webkitRequestFullScreen || root.mozRequestFullScreen || root.msRequestFullscreen;
+    if (!req) return;
+    try {
+      var p = req.call(root);
+      if (p && p["catch"]) p["catch"](function () {});
+    } catch (e) {}
+  }
+
+  // Keep the screen awake on newer devices (Screen Wake Lock API).
+  // Needs https or localhost. Old Kindles don't have it, so this does nothing there.
+  var wakeLock = null;
+  function keepAwake() {
+    if (wakeLock || !navigator.wakeLock || document.hidden) return;
+    try {
+      navigator.wakeLock.request("screen").then(function (lock) {
+        wakeLock = lock;
+        // The browser drops the lock when the page is hidden; forget it so we ask again.
+        lock.addEventListener("release", function () { wakeLock = null; });
+      }, function () {});
+    } catch (e) {}
+  }
+
+  document.onclick = function () {
+    keepAwake(); // some browsers only grant the lock after a tap
+    goFullscreen();
+  };
+  keepAwake();
+
+  // Hide the mouse cursor until it moves, then hide it again after 2s of stillness.
+  var cursorTimer = null;
+  var cursorShown = true;
+  function hideCursor() {
+    root.style.cursor = "none";
+    cursorShown = false;
+  }
+  document.onmousemove = function () {
+    if (!cursorShown) { root.style.cursor = ""; cursorShown = true; }
+    clearTimeout(cursorTimer);
+    cursorTimer = setTimeout(hideCursor, 2000);
+  };
+  hideCursor();
+
+  size();
+  tick();
+  window.onresize = size;
+  // If the Kindle wakes from sleep or the tab regains focus, resync immediately.
+  window.onfocus = tick;
+  document.addEventListener && document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { tick(); keepAwake(); }
+  }, false);
+</script>
+</body>
+</html>
