@@ -1,8 +1,11 @@
 <!DOCTYPE html>
-<html>
+<html style="background:#000;color:#fff">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<!-- Black from the very first paint: browser bar/UI colour, dark canvas, no white flash. -->
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
 <title>Clock</title>
 <!-- Outfit Medium (500) from Google Fonts; old browsers are served a TTF they can read. -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Outfit:500">
@@ -12,9 +15,11 @@
     padding: 0;
     width: 100%;
     height: 100%;
-    background: #fff;
-    color: #000;
+    background: #000;
+    color: #fff;
     overflow: hidden;
+    -webkit-tap-highlight-color: rgba(0,0,0,0); /* no grey flash on tap */
+    -webkit-user-select: none;
   }
   /* display:table centering works on the oldest Kindle WebKit (no flexbox needed) */
   #wrap {
@@ -37,25 +42,16 @@
   #ap {
     margin-left: 0.12em;
   }
-  /* Tap to switch between light and dark. */
-  html.dark, html.dark body {
-    background: #000;
-    color: #fff;
-  }
-
-  html, body {
-    -webkit-tap-highlight-color: rgba(0,0,0,0); /* no grey flash on tap */
-    -webkit-user-select: none;
-  }
 </style>
 </head>
-<body>
+<body style="background:#000;color:#fff">
 <div id="wrap"><div id="time"><span id="hm">&nbsp;</span><span id="ap"></span></div></div>
 <script>
   // ES5 only — the old Kindle "Experimental Browser" is an ancient WebKit.
   var el = document.getElementById("time");
   var hmEl = document.getElementById("hm");
   var apEl = document.getElementById("ap");
+  var root = document.documentElement;
   var shown = "";
   var timer = null;
 
@@ -136,21 +132,7 @@
   syncTime();
   setInterval(syncTime, 3600000);
 
-  // Tap to switch between light and dark. The choice is remembered when the browser allows it.
-  var root = document.documentElement;
-  var MODES = ["light", "dark"];
-  var mode = "light";
-  function setMode(m) {
-    mode = m;
-    root.className = m === "light" ? "" : m;
-    try { localStorage.setItem("clockMode", m); } catch (e) {}
-  }
-  try {
-    var saved = localStorage.getItem("clockMode");
-    if (!saved && localStorage.getItem("clockInverted") === "1") saved = "dark"; // older setting
-    for (var i = 0; i < MODES.length; i++) if (MODES[i] === saved) { mode = saved; root.className = saved === "light" ? "" : saved; }
-  } catch (e) {}
-  // Every tap also asks for full screen (browsers only allow this from a tap).
+  // A tap asks for full screen (browsers only allow this from a tap).
   // Uses whichever version the browser has; silently does nothing if it has none.
   function goFullscreen() {
     var fsEl = document.fullscreenElement || document.webkitFullscreenElement ||
@@ -182,14 +164,10 @@
   document.onclick = function () {
     keepAwake(); // some browsers only grant the lock after a tap
     goFullscreen();
-    var next = 0;
-    for (var i = 0; i < MODES.length; i++) if (MODES[i] === mode) next = (i + 1) % MODES.length;
-    setMode(MODES[next]);
   };
   keepAwake();
 
   // Hide the mouse cursor until it moves, then hide it again after 2s of stillness.
-  // Uses root.style (not className) so it never clashes with the colour mode.
   var cursorTimer = null;
   var cursorShown = true;
   function hideCursor() {
