@@ -44,14 +44,14 @@
   #ap {
     margin-left: 0.12em;
   }
-  /* Native, glyph-clipped background blur. The HTML text stays sharp. */
+  /* A single glyph-clipped layer carries both tint and background blur. */
   #hm, #ap { color: #fff; }
   #clock-frost {
     display: none;
     position: fixed;
     z-index: 1;
     pointer-events: none;
-    background: transparent;
+    background: rgba(255,220,233,0.24);
     -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
     -webkit-clip-path: url(#clock-glyph-clip);
@@ -59,7 +59,8 @@
   }
   .frost-on #wrap { z-index: 2; }
   .frost-on #clock-frost { display: block; }
-  .frost-on #hm, .frost-on #ap { color: rgba(255,220,233,0.24); }
+  /* HTML supplies layout and fallback. The same clipped layer paints tint and blur. */
+  .frost-on #hm, .frost-on #ap { color: transparent; }
   #clock-baseline {
     display: inline-block;
     width: 0;
@@ -119,11 +120,13 @@
     return [h + ":" + (m < 10 ? "0" : "") + m, ampm];
   }
 
+  var syncClockGlyphs = null;
   function size() {
     var w = window.innerWidth || document.documentElement.clientWidth;
     var h = window.innerHeight || document.documentElement.clientHeight;
     // Fit "12:00PM" comfortably across the width, but never taller than the screen allows.
     el.style.fontSize = Math.floor(Math.min(w * 0.19, h * 0.6)) + "px";
+    if (syncClockGlyphs) syncClockGlyphs();
   }
 
   // ---- Accurate time ----
@@ -141,6 +144,8 @@
       hmEl.innerHTML = parts[0];
       apEl.innerHTML = parts[1];
       shown = s;
+      // Commit both time strings and their shared glyph geometry before paint.
+      if (syncClockGlyphs) syncClockGlyphs();
     }
     // Re-aim at the next minute boundary every time, so timer drift never accumulates.
     // +50ms lands safely after :00. If a timer fires early anyway, the minute hasn't
@@ -1260,9 +1265,8 @@
     var layer = document.createElement("div");
     layer.id = "clock-frost"; layer.setAttribute("aria-hidden", "true");
     document.body.insertBefore(layer, document.getElementById("wrap"));
-    var pending = false;
+    var previous = "";
     function update() {
-      pending = false;
       var a = hm.getBoundingClientRect(), b = ap.getBoundingClientRect();
       if (!a.width || !b.width) return;
       var y = baseline.getBoundingClientRect().top;
@@ -1270,11 +1274,20 @@
       var y0 = Math.floor(Math.min(a.top, b.top)) - 8;
       var x1 = Math.ceil(Math.max(a.right, b.right)) + 8;
       var y1 = Math.ceil(Math.max(a.bottom, b.bottom)) + 8;
-      layer.style.left = x0 + "px"; layer.style.top = y0 + "px";
-      layer.style.width = (x1 - x0) + "px"; layer.style.height = (y1 - y0) + "px";
       var spans = [hm, ap], rects = [a, b];
+      var styles = [window.getComputedStyle(hm), window.getComputedStyle(ap)];
+      var key = [a.left,a.top,a.width,a.height,b.left,b.top,b.width,b.height,y,
+        hm.textContent,ap.textContent,styles[0].fontFamily,styles[0].fontSize,
+        styles[0].fontWeight,styles[0].letterSpacing,styles[1].fontFamily,
+        styles[1].fontSize,styles[1].fontWeight,styles[1].letterSpacing].join("|");
+      if (previous === key) return;
+      previous = key;
+      layer.style.left = x0 + "px";
+      layer.style.top = y0 + "px";
+      layer.style.width = (x1 - x0) + "px";
+      layer.style.height = (y1 - y0) + "px";
       for (var i = 0; i < 2; i++) {
-        var st = window.getComputedStyle(spans[i]), g = glyphs[i];
+        var st = styles[i], g = glyphs[i];
         g.setAttribute("x", rects[i].left - x0);
         g.setAttribute("y", y - y0);
         g.style.fontFamily = st.fontFamily;
@@ -1285,17 +1298,27 @@
       }
       document.documentElement.classList.add("frost-on");
     }
-    function schedule() {
-      if (pending) return;
-      pending = true;
-      (window.requestAnimationFrame || function (f) { setTimeout(f, 16); })(update);
-    }
-    var observer = new MutationObserver(schedule);
+    // Mutation observers run before paint, unlike a deferred animation-frame update.
+    var observer = new MutationObserver(update);
     observer.observe(hm, {childList:true, characterData:true, subtree:true});
     observer.observe(ap, {childList:true, characterData:true, subtree:true});
-    window.addEventListener("resize", schedule, false);
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
-    schedule();
+    syncClockGlyphs = update;
+    window.addEventListener("resize", update, false);
+    if (window.ResizeObserver) {
+      var layoutObserver = new ResizeObserver(update);
+      layoutObserver.observe(time);
+      layoutObserver.observe(hm);
+      layoutObserver.observe(ap);
+    }
+    function fontChanged() { previous = ""; update(); }
+    if (document.fonts) {
+      if (document.fonts.ready) document.fonts.ready.then(fontChanged);
+      if (document.fonts.addEventListener) document.fonts.addEventListener("loadingdone", fontChanged);
+    }
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) fontChanged();
+    }, false);
+    update();
   })();
 </script>
 </body>
