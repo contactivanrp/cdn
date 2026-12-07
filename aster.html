@@ -2,7 +2,7 @@
 <html style="background:#000;color:#fff">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no">
 <!-- Black from the very first paint: browser bar/UI color, dark canvas, no white flash. -->
 <meta name="theme-color" content="#000000">
 <meta name="color-scheme" content="dark">
@@ -11,7 +11,18 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Outfit:500">
 <style>
   /* Keep both the native cursor and the visual dot hidden. */
-  html, body, html * { cursor: none !important; }
+  html, body, html * {
+    cursor: none !important;
+    -webkit-user-select: none !important;
+    -moz-user-select: none !important;
+    -ms-user-select: none !important;
+    user-select: none !important;
+    -webkit-touch-callout: none;
+    -webkit-user-drag: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: none;
+  }
+  html, body { overscroll-behavior: none; }
   html, body {
     margin: 0;
     padding: 0;
@@ -99,6 +110,29 @@
   var hmEl = document.getElementById("hm");
   var apEl = document.getElementById("ap");
   var root = document.documentElement;
+  // Immersive clock: suppress native page gestures without blocking the worm's
+  // pointerdown/move/up events, pointer capture, or trusted fullscreen taps.
+  (function () {
+    if (!document.addEventListener) return;
+    function prevent(e) { if (e.cancelable !== false) e.preventDefault(); }
+    var opts = { capture: true, passive: false };
+    var events = ["contextmenu", "selectstart", "dragstart", "dblclick",
+      "wheel", "mousewheel", "DOMMouseScroll", "gesturestart", "gesturechange", "gestureend"];
+    for (var i = 0; i < events.length; i++) document.addEventListener(events[i], prevent, opts);
+    // Older iOS WebKit may ignore touch-action or viewport zoom restrictions.
+    // Leave single-finger pointer input alone; cancel only native multitouch zoom.
+    document.addEventListener("touchmove", function (e) {
+      if ((e.touches && e.touches.length > 1) || (typeof e.scale === "number" && e.scale !== 1)) prevent(e);
+    }, opts);
+    document.addEventListener("keydown", function (e) {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      var k = e.key, c = e.code, n = e.keyCode;
+      if (k === "+" || k === "=" || k === "-" || k === "_" || k === "0" ||
+          c === "Equal" || c === "Minus" || c === "Digit0" || c === "NumpadAdd" ||
+          c === "NumpadSubtract" || c === "Numpad0" || n === 107 || n === 109 ||
+          n === 187 || n === 189 || n === 48 || n === 96 || n === 61 || n === 173) prevent(e);
+    }, opts);
+  })();
   var shown = "";
   var timer = null;
   var fadeSafety = null;
