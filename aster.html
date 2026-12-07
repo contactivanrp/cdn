@@ -10,32 +10,8 @@
 <!-- Outfit Medium (500) from Google Fonts; old browsers are served a TTF they can read. -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Outfit:500">
 <style>
-  /* The frosted dot is the only cursor inside Aster. */
+  /* Keep both the native cursor and the visual dot hidden. */
   html, body, html * { cursor: none !important; }
-  #aster-cursor {
-    display: block;
-    opacity: 0;
-    visibility: hidden;
-    transition: opacity 650ms cubic-bezier(0.22,0.61,0.36,1), visibility 0s 650ms;
-    position: fixed;
-    left: 0;
-    top: 0;
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    background: rgba(255,220,233,0.24);
-    -webkit-backdrop-filter: blur(8px);
-    backdrop-filter: blur(8px);
-    pointer-events: none;
-    z-index: 2147483647;
-    transform: translate(-50%, -50%);
-    will-change: transform;
-  }
-  .aster-dot-active #aster-cursor {
-    opacity: 1;
-    visibility: visible;
-    transition: opacity 240ms cubic-bezier(0.22,0.61,0.36,1), visibility 0s;
-  }
   html, body {
     margin: 0;
     padding: 0;
@@ -253,32 +229,17 @@
   };
   keepAwake();
 
-  // The visible dot tracks the real hotspot directly. The kinetic spring below
-  // is only a virtual pursuit target for worms; no native cursor is shown.
+  // Invisible kinetic pointer target; preserve the original pursuit behaviour.
   var asterCursorPosition = null;
   (function () {
     if (!window.PointerEvent || !root.classList || !document.addEventListener) return;
     if (/Kindle|Silk|Kobo|Nook/i.test(navigator.userAgent || "")) return;
-    var dot = document.createElement("div");
-    dot.id = "aster-cursor";
-    dot.setAttribute("aria-hidden", "true");
-    document.body.appendChild(dot);
     var x=0,y=0,tx=0,ty=0,vx=0,vy=0,active=false,request=0,last=null;
-    var kind=null, owner=null, idleTimer=null;
+    var kind=null, owner=null;
     var raf=window.requestAnimationFrame || window.webkitRequestAnimationFrame;
-    function paint(){
-      dot.style.transform="translate3d("+(tx-10)+"px,"+(ty-10)+"px,0)";
-    }
-    // Idle opacity is independent of pointer coordinates. The worm keeps
-    // its original eased pursuit target even when the visible dot fades.
     asterCursorPosition=function(id){return active&&(kind==="mouse"||owner===id)?{x:x,y:y}:null;};
-    function fade(){clearTimeout(idleTimer);idleTimer=null;root.classList.remove("aster-dot-active");}
-    function wake(){
-      root.classList.add("aster-dot-active");
-      clearTimeout(idleTimer);idleTimer=setTimeout(fade,1450);
-    }
     function hide(){
-      fade();active=false;kind=null;owner=null;last=null;vx=vy=0;
+      active=false;kind=null;owner=null;last=null;vx=vy=0;
       if(request&&window.cancelAnimationFrame)window.cancelAnimationFrame(request);
       request=0;
     }
@@ -309,11 +270,8 @@
       }
       if(type!=="mouse"&&e.type!=="pointerdown"&&owner!==e.pointerId)return;
       var changed=!active||kind!==type||(type!=="mouse"&&owner!==e.pointerId);
-      var moved=changed||Math.hypot(e.clientX-tx,e.clientY-ty)>0.05;
       tx=e.clientX;ty=e.clientY;
       if(changed||e.type==="pointerdown"){x=tx;y=ty;vx=vy=0;active=true;kind=type;owner=e.pointerId;last=null;}
-      paint();
-      if(moved||e.type==="pointerdown"||e.type==="pointerup")wake();
       if(!raf){x=tx;y=ty;return;}
       if(!request&&(x!==tx||y!==ty||vx!==0||vy!==0))request=raf(animate);
     }
