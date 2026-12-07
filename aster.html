@@ -1271,8 +1271,8 @@
         a = worms[i];
         if (a.dragging) continue;
         if(!a.forceReady){a.ax=a.ay=a.fromAx=a.fromAy=0;}
-        var ax = a.fromAx + (a.ax - a.fromAx) * blend;
-        var ay = a.fromAy + (a.ay - a.fromAy) * blend;
+        var ax = (a.fromAx + (a.ax - a.fromAx) * blend) * gravityScale;
+        var ay = (a.fromAy + (a.ay - a.fromAy) * blend) * gravityScale;
         var h0 = Math.atan2(a.vy, a.vx);
         var nvx = a.vx + ax * dt, nvy = a.vy + ay * dt;
         var speed = Math.sqrt(nvx * nvx + nvy * nvy);
@@ -1585,7 +1585,38 @@
     var pressure=0, demand=0, transitionFrom=0, transitionAge=0, transitionDuration=1800;
     var overloadMs=0,recoveryMs=0,refreshMs=1000/120,refreshLearned=false;
     var refreshSamples=[],frameCost=0,lastPaint=null,paintCredit=0;
+    // Independent population relief: preserve momentum, reduce attraction only
+    // after substantial sustained rendering pressure with >8 visible worms.
+    // Both central and pair gravity share this factor. Never alter held pursuit,
+    // release intent, colours, spawn counts, or ordinary swimming speed limits.
+    var gravityScale=1,gravityFrom=1,gravityTarget=1,gravityAge=0,gravityDuration=4500;
+    var gravityStressMs=0,gravityRecoveryMs=0,paintCost=0;
     function ease01(x){x=clamp(x,0,1);return x*x*(3-2*x);}
+    function targetGravity(value){
+      if(value===gravityTarget)return;
+      gravityFrom=gravityScale;gravityTarget=value;gravityAge=0;
+      gravityDuration=value<gravityScale?4500:6500;
+    }
+    function adaptGravity(elapsed,visible){
+      if(elapsed<=0)return;
+      var dt=Math.min(elapsed,100), nativeHz=1000/refreshMs;
+      var reducedPaint=quality().paint < nativeHz*0.88;
+      var renderStress=elapsed>refreshMs*1.35||paintCost>refreshMs*0.82||frameCost>refreshMs*0.92;
+      if(visible<=8){
+        gravityStressMs=gravityRecoveryMs=0;targetGravity(1);
+      }else{
+        // Do not react to brief stalls or simply having many worms. The existing
+        // adaptive controller must have reached its rendering-reduction region.
+        var severe=pressure>=0.76&&(reducedPaint||renderStress);
+        var recovered=pressure<0.65&&!renderStress;
+        gravityStressMs=severe?gravityStressMs+dt:Math.max(0,gravityStressMs-2*dt);
+        gravityRecoveryMs=recovered?gravityRecoveryMs+dt:Math.max(0,gravityRecoveryMs-2*dt);
+        if(gravityStressMs>=1200){targetGravity(0.22);gravityStressMs=0;gravityRecoveryMs=0;}
+        else if(gravityRecoveryMs>=2600){targetGravity(1);gravityRecoveryMs=0;gravityStressMs=0;}
+      }
+      gravityAge=Math.min(gravityDuration,gravityAge+dt);
+      gravityScale=gravityFrom+(gravityTarget-gravityFrom)*ease01(gravityAge/gravityDuration);
+    }
     function quality(){
       // Overload is continuous, with independently eased workload curves. Paint
       // reduction is deliberately last; physics always consumes real elapsed time.
@@ -1593,15 +1624,19 @@
         step:120-90*ease01((pressure-0.22)/0.78),paint:1000/refreshMs-(Math.max(30,1000/refreshMs)-30)*ease01((pressure-0.68)/0.32)};
     }
     function targetPressure(p){p=clamp(p,0,1);if(Math.abs(p-demand)<0.0001)return;transitionFrom=pressure;transitionAge=0;demand=p;}
+    function wormVisible(w){
+      var n=w.nodes,pad=w.r*1.12;
+      for(var j=0;j<n.length;j++){
+        var a=n[j],b=n[Math.min(j+1,n.length-1)];
+        if(Math.max(a[0],b[0])+pad>=0&&Math.min(a[0],b[0])-pad<=W&&
+           Math.max(a[1],b[1])+pad>=0&&Math.min(a[1],b[1])-pad<=H)return true;
+      }
+      return false;
+    }
     function visibleCount(){
       var count=0;
       for(var i=0;i<worms.length;i++){
-        var w=worms[i],n=w.nodes,pad=w.r*1.12;
-        for(var j=0;j<n.length;j++){
-          var a=n[j],b=n[Math.min(j+1,n.length-1)];
-          if(Math.max(a[0],b[0])+pad>=0&&Math.min(a[0],b[0])-pad<=W&&
-             Math.max(a[1],b[1])+pad>=0&&Math.min(a[1],b[1])-pad<=H){count++;break;}
-        }
+        if(wormVisible(worms[i]))count++;
         if(count>8)return count;
       }
       return count;
@@ -1633,6 +1668,7 @@
     function mono(){return window.performance&&performance.now?performance.now():now();}
     function resetTiming(){
       lastCallback=null;lastPaint=null;paintCredit=0; sampleAge=SAMPLE_MS;forceAge=tintAge=SAMPLE_MS;overloadMs=recoveryMs=0;
+      gravityStressMs=gravityRecoveryMs=0;paintCost=0;
       for(var i=0;i<worms.length;i++) worms[i].forceReady=false;
     }
     function slowTasks(t){
@@ -1640,8 +1676,11 @@
       for(i=worms.length-1;i>=0;i--){
         w=worms[i]; if(w.dragging)continue; var dx=w.x-CX,dy=w.y-CY,dd=Math.sqrt(dx*dx+dy*dy),bd=barDelta(w.x,w.y);
         var db=Math.sqrt(bd[0]*bd[0]+bd[1]*bd[1]);
-        var energy=0.5*(w.vx*w.vx+w.vy*w.vy)-GM/Math.sqrt(db*db+EPS*EPS);
-        if(dd>reach*2.4||(dd>reach+w.r*8&&energy>0)) worms.splice(i,1);
+        var energy=0.5*(w.vx*w.vx+w.vy*w.vy)-GM*gravityScale/Math.sqrt(db*db+EPS*EPS);
+        // Keep existing escape distances, but never remove a visible body during
+        // gravity relief. A conservative padded segment test includes the tail.
+        if((dd>reach*2.4||(dd>reach+w.r*8&&energy>0))&&
+           (gravityScale===1||!wormVisible(w))) worms.splice(i,1);
       }
       var onScreen=0, automatic=0;
       for(i=0;i<worms.length;i++) {
@@ -1699,7 +1738,7 @@
       if(elapsed<0){elapsed=0;resetTiming();}
       if(!revealed){revealed=true;cv.style.opacity="1";revealClock();}
       if(t-lastMeasure>2000){measureBar();lastMeasure=t;}
-      var visible=visibleCount();adapt(elapsed,visible);
+      var visible=visibleCount();adapt(elapsed,visible);adaptGravity(elapsed,visible);
       var profile=quality(),step=1000/profile.step;
       // Consume the actual foreground elapsed time; never silently drop it as
       // the old 33ms cap did. Bound the work, not the elapsed time. Large stalls
@@ -1707,16 +1746,20 @@
       var count=Math.max(1,Math.min(12,Math.ceil(elapsed/(step*1.10)))),dt=elapsed/count;
       if(elapsed>0)for(var k=0;k<count;k++)simulate(t,dt);
       // Recheck because a worm can cross the edge during this integration.
-      if(pressure>0&&visibleCount()<=8){pressure=demand=transitionFrom=transitionAge=0;profile=quality();paintCredit=0;}
+      if((pressure>0||gravityTarget<1)&&visibleCount()<=8){
+        pressure=demand=transitionFrom=transitionAge=0;profile=quality();paintCredit=0;
+        gravityStressMs=gravityRecoveryMs=0;targetGravity(1);
+      }
       // Fractional paint cadence spreads skipped callbacks across the easing
       // curve instead of immediately switching to every second or fourth frame.
       var nativePaint=pressure<=0.68,paintPeriod=1000/profile.paint;
       paintCredit=Math.min(paintPeriod*2,paintCredit+elapsed);
       if(nativePaint||lastPaint===null||paintCredit>=paintPeriod-refreshMs*0.12){
         paintCredit=nativePaint?0:Math.max(0,paintCredit-paintPeriod);
-        lastPaint=ts;ctx.clearRect(0,0,W,H);
+        var paintStarted=mono();lastPaint=ts;ctx.clearRect(0,0,W,H);
         try{for(var i=0;i<worms.length;i++)drawWorm(worms[i],wormOpacity(worms[i],t));}
         catch(e){if(!renderError&&window.console&&console.error)console.error("Clock rendering:",e);renderError=true;}
+        paintCost=paintCost*0.82+(mono()-paintStarted)*0.18;
       }
       frameCost=frameCost*0.82+(mono()-started)*0.18;
     }
