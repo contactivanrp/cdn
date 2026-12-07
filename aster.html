@@ -257,7 +257,7 @@
   // fold back on themselves. The body trails behind the head like a soft
   // rope. Every worm on screen has its own gradient, and when two come near, their
   // colors bleed into each other on the sides that face each other, then recover as
-  // they part. Original gradient strokes, about 30 frames a second, and it
+  // they part. Original gradient strokes, up to 120 display-synchronized frames a second, and it
   // pauses when the page is hidden. ES5; skipped on e-ink readers.
   (function () {
     var ua = navigator.userAgent || "";
@@ -290,8 +290,8 @@
     var SPEED = sm ? Math.max(0.1, parseFloat(sm[1])) : 1;   // ?speed=3 to fast-forward
 
     var raf = window.requestAnimationFrame || window.webkitRequestAnimationFrame ||
-              function (f) { return setTimeout(f, 33); };
-    var MAX = 8, NODES = 16, SUB = 5, FRAME_MS = 32;          // ~30 fps is plenty
+              function (f) { return setTimeout(function () { f(mono()); }, 33); };
+    var MAX = 8, NODES = 16, SUB = 5; // Original geometry; draw at every display callback.
     var W, H, S, dpr, CX, CY, GM, GP, EPS, VMIN, VMAX, TURN;
     var BX, BY, HL = 0, lastMeasure = 0;   // the gravity bar behind the time: center and half-length
     // The central pull isn't a point: it's stretched along the time itself, so worms
@@ -310,7 +310,7 @@
       return [px - x, BY - y];
     }
     var worms = [];
-    var nextSpawn = 0, last = 0, lastDraw = 0;
+    var nextSpawn = 0;
 
     function rand(a, b) { return a + Math.random() * (b - a); }
     function now() { return new Date().getTime(); }
@@ -361,7 +361,7 @@
     // ---- Output. On a P3 screen each final color is pushed a little further out in
     // chroma (same lightness and hue), kept inside what P3 can show, and handed to the
     // canvas as a P3 color. Elsewhere it stays plain sRGB.
-    var P3BOOST = 1.18;
+    var P3BOOST = 1.28;
     function linP3(r, g, b) {
       return [0.8224621 * r + 0.1775380 * g, 0.0331941 * r + 0.9668058 * g, 0.0170827 * r + 0.0723974 * g + 0.9105199 * b];
     }
@@ -369,91 +369,378 @@
       var v = okToLin(o[0], o[1] * k, o[2] * k), p = linP3(v[0], v[1], v[2]);
       return p[0] >= -0.0005 && p[1] >= -0.0005 && p[2] >= -0.0005 && p[0] <= 1.0005 && p[1] <= 1.0005 && p[2] <= 1.0005 ? p : null;
     }
-    function toDisp(c, out) {         // final color → the triple the canvas is given (0–255)
-      if (!P3) { out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; return out; }
-      var p = null;
-      if (OK) {
-        var o = linToOK(lin(c[0]), lin(c[1]), lin(c[2]));
-        p = inP3(o, P3BOOST);
-        if (!p) {                     // too far: find the strongest push that still fits
-          var lo = 1, hi = P3BOOST;
-          p = inP3(o, 1);
-          for (var it = 0; it < 6; it++) { var mid = (lo + hi) / 2, pm = inP3(o, mid); if (pm) { lo = mid; p = pm; } else hi = mid; }
+    // Continuous green exclusion: preserve red/gold and blue/cyan, but keep
+    // green below the dominant warm or cool channel, including pastel tints.
+    // The cap converges continuously at neutral colors (r == b).
+    function nonGreenG(r, g, b) {
+      var ceiling = r >= b ? b + 0.82 * (r - b) : b - 0.20 * (b - r);
+      return Math.min(g, ceiling);
+    }
+    // OKLCH is the cylindrical form of OKLab. Preserve the palette's lightness
+    // profile, with monotone transitions and soft limits on extreme values.
+    // Allowed hue arc runs from blue-cyan through violet/red to golden amber.
+    // Never take the short route through green, nor through a neutral muddy centre.
+    var HMIN = -130, HMAX = 85, DEG = Math.PI / 180;
+    var LMIN=0.30, LMAX=0.92, LSTEP=0.02, LROWS=31;
+    var gamutTables = {}, gammaTable = [];
+    function richLightness(L) {
+      // Keep the deep tones and luminous highlights with tangent-matched knees.
+      if (L < 0.43) return 0.43 - 0.13 * (1 - Math.exp((L - 0.43) / 0.13));
+      if (L > 0.81) return 0.81 + 0.10 * (1 - Math.exp((0.81 - L) / 0.10));
+      return L;
+    }
+    function colorEase(a,b,x) {
+      var t=clamp((x-a)/(b-a),0,1);
+      return t*t*(3-2*t);
+    }
+    function richChroma(C, L) {
+      // Same rich chroma targets, but no jumps at saturation/lightness thresholds.
+      var k = 1.10 + 0.06*colorEase(0.055,0.105,C)
+                   - 0.05*colorEase(0.15,0.21,C);
+      k *= 1 + 0.03*(1-colorEase(0.39,0.45,L)) - 0.04*colorEase(0.77,0.83,L);
+      return C * k;
+    }
+    function isotonicFit(values, increasing) {
+      var blocks = [], i, j;
+      for (i = 0; i < values.length; i++) {
+        blocks.push({ start: i, end: i, sum: increasing ? values[i] : -values[i], count: 1 });
+        while (blocks.length > 1) {
+          var a = blocks[blocks.length - 2], b = blocks[blocks.length - 1];
+          if (a.sum / a.count <= b.sum / b.count) break;
+          a.end = b.end; a.sum += b.sum; a.count += b.count; blocks.pop();
         }
       }
-      if (!p) p = linP3(lin(c[0]), lin(c[1]), lin(c[2]));   // the same color, just written in P3
-      out[0] = clamp(gam(p[0]), 0, 1) * 255; out[1] = clamp(gam(p[1]), 0, 1) * 255; out[2] = clamp(gam(p[2]), 0, 1) * 255;
+      var out = [];
+      for (i = 0; i < blocks.length; i++) {
+        var level = blocks[i].sum / blocks[i].count;
+        if (!increasing) level = -level;
+        for (j = blocks[i].start; j <= blocks[i].end; j++) out[j] = level;
+      }
       return out;
     }
-    function fmt(r, g, b) {             // always a valid color: NaN or out of range becomes 0–255
-      r = r > 0 ? (r < 255 ? r : 255) : 0; g = g > 0 ? (g < 255 ? g : 255) : 0; b = b > 0 ? (b < 255 ? b : 255) : 0;
-      if (P3) return "color(display-p3 " + (r / 255).toFixed(4) + " " + (g / 255).toFixed(4) + " " + (b / 255).toFixed(4) + ")";
-      return "rgb(" + (r | 0) + "," + (g | 0) + "," + (b | 0) + ")";
+    function fitError(src, fit) {
+      var e = 0;
+      for (var i = 0; i < src.length; i++) {
+        var d = src[i] - fit[i];
+        e += d * d;
+      }
+      return e;
+    }
+    function monotoneLightness(values) {
+      var inc = isotonicFit(values, true), dec = isotonicFit(values, false);
+      var chooseInc = Math.abs(values[values.length - 1] - values[0]) > 0.03 ?
+        values[values.length - 1] >= values[0] : fitError(values, inc) <= fitError(values, dec);
+      var chosen = chooseInc ? inc : dec;
+      // Blend the fitted curve with an eased end-to-end ramp so contrast lives toward
+      // the head/tail, not as a dip or bump in the middle.
+      var out = [], a = chosen[0], b = chosen[chosen.length - 1];
+      for (var i = 0; i < chosen.length; i++) {
+        var t = chosen.length < 2 ? 0 : i / (chosen.length - 1);
+        var e = t * t * (3 - 2 * t);
+        var ramp = a + (b - a) * e;
+        out[i] = clamp(chosen[i] * 0.72 + ramp * 0.28, LMIN, LMAX);
+      }
+      return out;
+    }
+    for (var gi = 0; gi <= 4096; gi++) gammaTable[gi] = gam(gi / 4096) * 255;
+    function fastGamma(x) {
+      var p = clamp(x,0,1)*4096, i = Math.min(4095,Math.floor(p));
+      return gammaTable[i]+(gammaTable[i+1]-gammaTable[i])*(p-i);
+    }
+    function safeHue(h) {
+      while (h > 180) h -= 360;
+      while (h < -180) h += 360;
+      if (h >= HMIN && h <= HMAX) return h;
+      // Compare angular distances, including across the wrap at ±180.
+      var da = Math.abs(h-HMIN), db = Math.abs(h-HMAX);
+      return Math.min(da,360-da) < Math.min(db,360-db) ? HMIN : HMAX;
+    }
+    function toHC(rgb) {
+      var o = toOK(rgb), C = Math.sqrt(o[1]*o[1]+o[2]*o[2]);
+      return [safeHue(Math.atan2(o[2],o[1])/DEG),clamp(C,0.045,0.34),o[0]];
+    }
+    function displayLinear(L,h,C) {
+      var a = Math.cos(h*DEG)*C, b = Math.sin(h*DEG)*C;
+      var v = okToLin(L,a,b);
+      return P3 ? linP3(v[0],v[1],v[2]) : v;
+    }
+    function gamutFor(row) {
+      var L=LMIN+row*LSTEP, key=String(row), table=gamutTables[key];
+      if (table) return table;
+      table = [];
+      for (var h = HMIN; h <= HMAX; h++) {
+        var lo = 0, hi = 0.45;
+        for (var i=0;i<15;i++) {
+          var m=(lo+hi)/2, v=displayLinear(L,h,m);
+          if (v[0]>=0 && v[0]<=1 && v[1]>=0 && v[1]<=1 && v[2]>=0 && v[2]<=1) lo=m; else hi=m;
+        }
+        table.push(lo);
+      }
+      gamutTables[key] = table; return table;
+    }
+    function paletteHC(pal,t) {
+      if (!pal.__hc) {
+        var stops=[], lightness=[];
+        for (var i=0;i<pal.length;i++) {
+          var hc=toHC(pal[i]); hc[2]=richLightness(hc[2]); stops.push(hc); lightness.push(hc[2]);
+        }
+        // Only correct isolated low-chroma interior stops. Preserve intentional
+        // soft endpoints and broad tonal changes, including beige and ink routes.
+        var chroma=[];
+        for (i=0;i<stops.length;i++) chroma.push(stops[i][1]);
+        for (i=1;i<stops.length-1;i++) {
+          var neighbor=Math.min(chroma[i-1],chroma[i+1]);
+          stops[i][1]=Math.max(chroma[i],neighbor*0.82);
+        }
+        lightness = monotoneLightness(lightness);
+        for (i = 0; i < stops.length; i++) stops[i][2] = lightness[i];
+        pal.__hc=stops; pal.__hcCache={};
+      }
+      // Redistribute the curve by actual perceptual distance, once per palette.
+      // This keeps even the boldest hue route from concentrating into narrow bands.
+      if (!pal.__hcLut) {
+        var stops=pal.__hc, path=[], lengths=[], total=0, prev=null;
+        for (var z=0;z<=512;z++) {
+          var q=z/512*(stops.length-1), i=Math.min(stops.length-2,Math.floor(q)), f=q-i;
+          function channel(k) {
+            var y0=stops[i][k],y1=stops[i+1][k],d=y1-y0;
+            var dp=i>0?y0-stops[i-1][k]:d,dn=i+2<stops.length?stops[i+2][k]-y1:d;
+            var m0=dp*d>0?2*dp*d/(dp+d):0,m1=dn*d>0?2*dn*d/(dn+d):0;
+            var f2=f*f,f3=f2*f;
+            return (2*f3-3*f2+1)*y0+(f3-2*f2+f)*m0+(-2*f3+3*f2)*y1+(f3-f2)*m1;
+          }
+          var h=clamp(channel(0),HMIN,HMAX), C=clamp(channel(1),0.045,0.34);
+          var L=clamp(channel(2),LMIN,LMAX);
+          var actualC=displayChroma(L,h,C), lab=[L,Math.cos(h*DEG)*actualC,Math.sin(h*DEG)*actualC];
+          if(prev) total+=labDistance(prev,lab);
+          path.push([h,C,L]);lengths.push(total);prev=lab;
+        }
+        var lut=[],j=1;
+        for(z=0;z<=256;z++) {
+          var d=total*z/256;
+          while(j<512&&lengths[j]<d)j++;
+          var span=lengths[j]-lengths[j-1],f=span>0?clamp((d-lengths[j-1])/span,0,1):0;
+          lut.push([path[j-1][0]+(path[j][0]-path[j-1][0])*f,path[j-1][1]+(path[j][1]-path[j-1][1])*f,path[j-1][2]+(path[j][2]-path[j-1][2])*f]);
+        }
+        pal.__hcLut=lut;
+      }
+      t=clamp(t,0,1);var key=String(t),hit=pal.__hcCache[key];
+      if(hit)return hit;
+      var q=t*256,i=Math.min(255,Math.floor(q)),f=q-i,a=pal.__hcLut[i],b=pal.__hcLut[i+1];
+      hit=[a[2]+(b[2]-a[2])*f,a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f];
+      pal.__hcCache[key]=hit;return hit;
+    }
+    function displayChroma(L,h,C) {
+      // Shared 2-D gamut table: interpolate across lightness and hue. No per-frame
+      // gamut searches. Rows are generated once and reused across every worm.
+      var q=clamp(h-HMIN,0,HMAX-HMIN), j=Math.min(HMAX-HMIN-1,Math.floor(q)),f=q-j;
+      var v=clamp((L-LMIN)/LSTEP,0,LROWS),r=Math.min(LROWS-1,Math.floor(v)),u=v-r;
+      var a=gamutFor(r),b=gamutFor(r+1);
+      var x=a[j]+(a[j+1]-a[j])*f,y=b[j]+(b[j+1]-b[j])*f;
+      var limit=x+(y-x)*u-0.003;
+      var boosted = richChroma(C, L) * (P3 ? P3BOOST : 1.03);
+      // A narrow, C1-continuous gamut knee instead of a hard chroma corner.
+      // Full chroma is unchanged away from the display boundary; never alter L.
+      var want=Math.max(0.045,boosted), knee=Math.min(0.008,Math.max(0,limit)*0.08);
+      if(knee>0 && Math.abs(want-limit)<knee) {
+        var d=limit+knee-want;
+        return Math.max(0,limit-d*d/(4*knee));
+      }
+      return Math.max(0,Math.min(want,limit));
+    }
+    function shadeHC(pal,L,h,C,out) {
+      h=clamp(h,HMIN,HMAX); L=clamp(L,LMIN,LMAX);
+      var c=displayChroma(L,h,C);
+      var v=displayLinear(L,h,c);
+      out[0]=fastGamma(v[0]); out[1]=fastGamma(v[1]); out[2]=fastGamma(v[2]);
+      out[3]=h; out[4]=C; out[5]=L; return out;
+    }
+    function fmt(r,g,b) {
+      if(P3) return "color(display-p3 "+(r/255).toFixed(4)+" "+(g/255).toFixed(4)+" "+(b/255).toFixed(4)+")";
+      return "rgb("+Math.round(r)+","+Math.round(g)+","+Math.round(b)+")";
+    }
+    function betweenHC(pal,a,b,f,out) {
+      return shadeHC(pal,a[5]+(b[5]-a[5])*f,a[3]+(b[3]-a[3])*f,a[4]+(b[4]-a[4])*f,out);
+    }
+    function addGradientSpan(g,a,b,ca,cb,pal) {
+      // Canvas interpolates in its own RGB space; insert perceptual samples only
+      // for longer colour spans so that even overlaps follow the intended L curve.
+      var n=Math.min(12,Math.max(1,Math.ceil(Math.abs(ca[3]-cb[3])/8),Math.ceil(Math.abs(ca[4]-cb[4])/0.025),Math.ceil(Math.abs(ca[5]-cb[5])/0.025)));
+      for(var k=1;k<n;k++) {
+        var f=k/n, c=betweenHC(pal,ca,cb,f,[]);
+        g.addColorStop(a+(b-a)*f,fmt(c[0],c[1],c[2]));
+      }
+      g.addColorStop(b,fmt(cb[0],cb[1],cb[2]));
     }
 
     // Gradients from the references, head → middle → tail.
     // Each worm runs head → tail through its own run of colors. Bright sherbet runs,
     // plus deeper inky ones (navy, plum, violet) like the reference art.
     var PALETTES = [
-      ["#ff7a1a", "#ffb3a0", "#ffc8f0", "#b9a4ff", "#9fb4ff"],   // orange → blush → lavender → periwinkle
+      ["#ff7a1a", "#ff9a88", "#f9a0d9", "#b9a4ff", "#9fb4ff"],   // orange → blush → lavender → periwinkle
       ["#ff8a6a", "#e0328f", "#8a1673", "#3b2a9e", "#4d7dff"],   // coral → magenta → plum → indigo → blue
       ["#1c2380", "#4a4fd8", "#8f9bff", "#e6d4ff"],              // navy → cobalt → periwinkle → lilac
       ["#ff4d1f", "#ff7a2a", "#ffb02e", "#ffe14a"],              // tomato → orange → mango → yellow
       ["#b06bff", "#9a86ff", "#a9d4ff", "#d8f4ff"],              // violet → lavender → ice blue
       ["#2a1470", "#7a3cff", "#c46bff", "#7fd6ff"],              // ink → violet → orchid → cyan glint
-      ["#ffb020", "#ff8ac0", "#c2309a", "#5b1a78"],              // mango → pink → berry → plum
+      ["#ffa51d", "#fa569a", "#c2309a", "#5b1a78"],              // mango → pink → berry → plum
       ["#ff2d8a", "#ff7a59", "#ffc2e0"],                         // hot pink → coral → blush
       ["#00b8ff", "#7a5cff", "#ff4fd8", "#ffb3e6"],              // cyan → violet → magenta → pink
-      ["#3f6bff", "#ff9ad5", "#ffe3f1", "#ff7a3d"],              // blue → pink → pearl → orange
+      ["#3f6bff", "#ef79d3", "#ff789c", "#ff7a3d"],              // blue → orchid pink → rose → orange
       ["#ffd23d", "#ff8a3d", "#ff4fa3", "#8a3cff"],              // sun → orange → pink → violet
-      ["#ff5e7e", "#ffa24d", "#ffe066"]                          // coral → mango → butter
+      ["#ff5e7e", "#ffa24d", "#ffe066"],                         // coral → mango → butter
+      ["#ffd0c2", "#b04cff", "#3d2eff", "#0ab8ff"],              // peach → electric violet → cobalt → cyan
+      ["#f6e1d2", "#ff8bc2", "#ff6c45", "#7728ff"],              // warm beige → pink → coral → ultraviolet
+      ["#1f175f", "#4d39ff", "#ff61b8", "#ffe0c8"],              // deep indigo → neon blue → pink → pearl beige
+      ["#ffb92e", "#f66e99", "#d58af5", "#8ed8ff"],              // gold → rose → lilac → ice cyan
+      ["#ffe4d5", "#ff9358", "#ff3aa7", "#6f62ff"],              // cream peach → orange → fuchsia → iris
+      ["#ffae87", "#ffb391", "#d594ff", "#4260ff"]               // apricot → shell → lavender → royal blue
     ];
-    for (var pi = 0; pi < PALETTES.length; pi++)
-      for (var pj = 0; pj < PALETTES[pi].length; pj++) {
-        var hc = hex(PALETTES[pi][pj]);
-        hc.__ok = linToOK(lin(hc[0]), lin(hc[1]), lin(hc[2]));   // cached for blending
-        PALETTES[pi][pj] = hc;
+    function prepPalette(pal, tag) {
+      pal.kind = tag || pal.kind || "fixed";
+      for (var i = 0; i < pal.length; i++) {
+        if (typeof pal[i] === "string") pal[i] = hex(pal[i]);
+        pal[i].__ok = linToOK(lin(pal[i][0]), lin(pal[i][1]), lin(pal[i][2]));
       }
-
-    // Mixing two colors in RGB can sag into murky browns and grays, so every blend is
-    // lifted back to full brightness and a little extra saturation.
-    // Green is never allowed to lead either: if a blend (say yellow meeting blue) drifts
-    // toward green or khaki, green is held just under the warmer or cooler channel, which
-    // turns it back into yellow, peach, cyan or lilac.
-    function vivid(c) {
-      // Cool colors (blues, violets, magentas, plums) may stay deep and inky; warm ones
-      // (reds, oranges, yellows) are lifted to full brightness, because a dark warm color
-      // is exactly what reads as brown. The two blend smoothly by hue, so color never
-      // jumps in brightness as it shifts.
-      var hi = Math.max(c[0], c[1], c[2]) || 1;
-      var coolR = clamp((c[2] / (c[0] + 1) - 0.3) / 0.35, 0, 1);       // blue vs red
-      var coolG = clamp((c[2] - c[1]) / 60 + 0.5, 0, 1);              // blue vs green
-      var cool = coolR * coolG; cool = cool * cool * (3 - 2 * cool);
-      var top = 255 + (Math.max(hi, 70) - 255) * cool, k = top / hi;
-      var r = clamp(top - (top - c[0] * k) * 1.15, 0, 255);
-      var g = clamp(top - (top - c[1] * k) * 1.15, 0, 255);
-      var b = clamp(top - (top - c[2] * k) * 1.15, 0, 255);
-      var cap = Math.max(r, b) * 0.9;
-      if (g > cap) g = cap;
-      return [r, g, b];
+      pal.__samples = {};
+      return pal;
     }
-    function colorAt(pal, t) {
-      t = clamp(t, 0, 1);
-      var f = t * (pal.length - 1), i = Math.min(Math.floor(f), pal.length - 2);
-      return vivid(mixOK(pal[i], pal[i + 1], f - i));
-    }
-
-    // All sampled palette colors are immutable. Share them across worms and frames.
-    // Their OKLab coordinates are cached using the original conversion, not approximated.
-    function cachedPaletteColor(pal, t) {
-      var cache = pal.__samples || (pal.__samples = {});
-      var key = String(t);
-      if (!cache[key]) {
-        var rgb = colorAt(pal, t);
-        rgb.__ok = toOK(rgb);
-        cache[key] = rgb;
+    for (var pi = 0; pi < PALETTES.length; pi++) prepPalette(PALETTES[pi], "fixed");
+    function hslToRgb(h, s, l) {
+      h = ((h % 360) + 360) % 360 / 360;
+      s = clamp(s, 0, 1); l = clamp(l, 0, 1);
+      var r, g, b;
+      if (s === 0) { r = g = b = l; }
+      else {
+        var q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+        var p = 2 * l - q;
+        function hue2rgb(t) {
+          if (t < 0) t += 1;
+          if (t > 1) t -= 1;
+          if (t < 1 / 6) return p + (q - p) * 6 * t;
+          if (t < 1 / 2) return q;
+          if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+          return p;
+        }
+        r = hue2rgb(h + 1 / 3); g = hue2rgb(h); b = hue2rgb(h - 1 / 3);
       }
-      return cache[key];
+      return [r * 255, g * 255, b * 255];
+    }
+    // New palettes are smooth OKLab curves, not a row of equally spaced color stops.
+    // Rounded cubic B-splines avoid corners in the color trajectory; arc-length
+    // resampling distributes contrast evenly along the body. All work is done at birth.
+    function safePaletteRGB(c) {
+      var r = c[0], g = c[1], b = c[2];
+      // Keep warm colors on the red/orange/gold side (not yellow-green), and
+      // cool colors on the cyan/blue side. Preserve genuine brown and beige.
+      return [r, nonGreenG(r, g, b), b];
+    }
+    function labDistance(a, b) {
+      var x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+      return Math.sqrt(x*x + y*y + z*z);
+    }
+    function buildSmoothPalette(pal) {
+      var controls = [], path = [], lengths = [], total = 0, i, j, k;
+      for (i = 0; i < pal.length; i++) controls.push(toOK(pal[i]));
+      // Triple endpoints make the spline pass through the first and last colors.
+      controls.unshift(controls[0], controls[0]);
+      controls.push(controls[controls.length-1], controls[controls.length-1]);
+      var previous = null;
+      for (i = 0; i < controls.length - 3; i++) {
+        var a = controls[i], b = controls[i+1], c = controls[i+2], d = controls[i+3];
+        for (j = 0; j <= 32; j++) {
+          if (i && j === 0) continue;
+          var u = j / 32, u2 = u*u, u3 = u2*u, v = 1-u;
+          var w0 = v*v*v/6, w1 = (3*u3-6*u2+4)/6;
+          var w2 = (-3*u3+3*u2+3*u+1)/6, w3 = u3/6;
+          var lab = [];
+          for (k = 0; k < 3; k++) lab[k] = a[k]*w0+b[k]*w1+c[k]*w2+d[k]*w3;
+          var rgb = safePaletteRGB(fromOK(lab));
+          var actual = toOK(rgb);
+          if (previous) total += labDistance(previous, actual);
+          path.push(rgb); lengths.push(total); previous = actual;
+        }
+      }
+      var lut = [], p = 1;
+      for (i = 0; i <= 256; i++) {
+        var distance = total * i / 256;
+        while (p < path.length-1 && lengths[p] < distance) p++;
+        var span = lengths[p]-lengths[p-1];
+        var f = span > 0 ? clamp((distance-lengths[p-1])/span,0,1) : 0;
+        lut.push(mix(path[p-1],path[p],f));
+      }
+      pal.__smooth = lut;
+      pal.__length = total;
+      pal.__samples = {};
+      return pal;
+    }
+    // Hue ranges deliberately skip the green/olive sector. Saturation and lightness
+    // are independent so the generator explores jewel, neon, pastel, ink and earth.
+    var HSL_FAMILIES = {
+      red: [350, 372, 0.84, 1, 0.34, 0.66],
+      ember: [8, 30, 0.90, 1, 0.38, 0.70],
+      gold: [32, 48, 0.88, 1, 0.48, 0.72],
+      coral: [350, 388, 0.76, 1, 0.52, 0.75],
+      rose: [320, 349, 0.76, 1, 0.44, 0.73],
+      magenta: [294, 328, 0.82, 1, 0.36, 0.68],
+      violet: [262, 292, 0.78, 1, 0.32, 0.66],
+      lilac: [250, 295, 0.56, 0.90, 0.54, 0.77],
+      cobalt: [218, 255, 0.84, 1, 0.30, 0.65],
+      cyan: [194, 211, 0.78, 1, 0.42, 0.68],
+      ice: [194, 236, 0.62, 0.92, 0.54, 0.76],
+      ink: [220, 293, 0.58, 1, 0.08, 0.28],
+      wine: [320, 370, 0.58, 0.92, 0.18, 0.40],
+      sand: [18, 43, 0.38, 0.70, 0.54, 0.76],
+      copper: [12, 35, 0.56, 0.92, 0.28, 0.56],
+      pearl: [15, 36, 0.42, 0.72, 0.66, 0.80],
+      blush: [322, 368, 0.54, 0.84, 0.60, 0.79]
+    };
+    function makeStop(family) {
+      var f = HSL_FAMILIES[family];
+      return safePaletteRGB(hslToRgb(rand(f[0],f[1]),rand(f[2],f[3]),rand(f[4],f[5])));
+    }
+    function generateProceduralPalette() {
+      // Deliberate hue routes, but every stop's H, S and L is newly randomized.
+      // No discontinuous palette changes once a worm has been born.
+      var routes = [
+        ["gold","ember","magenta","violet"],
+        ["cobalt","violet","rose","gold"],
+        ["pearl","coral","wine","violet","cobalt"],
+        ["ice","cyan","cobalt","ink"],
+        ["sand","copper","wine","magenta"],
+        ["ink","violet","lilac","pearl"],
+        ["blush","rose","ember","gold"],
+        ["cyan","cobalt","magenta","blush"],
+        ["pearl","sand","ember","red"],
+        ["wine","rose","lilac","ice"],
+        ["copper","coral","pearl","lilac"],
+        ["ink","cobalt","violet","magenta","coral"],
+        ["gold","pearl","blush","rose"],
+        ["red","wine","violet","ice"],
+        ["violet","magenta","ember","gold","pearl"],
+        ["ink","wine","copper","sand"],
+        ["lilac","cobalt","cyan","ice"],
+        ["coral","magenta","violet","ink"]
+      ];
+      var pal, route, i;
+      // Reject unusually long color paths: bold overall, never crammed into bands.
+      for (var attempt = 0; attempt < 12; attempt++) {
+        route = routes[Math.floor(Math.random()*routes.length)].slice();
+        if (Math.random() < 0.5) route.reverse();
+        pal = [];
+        for (i = 0; i < route.length; i++) pal.push(makeStop(route[i]));
+        prepPalette(pal,"procedural"); buildSmoothPalette(pal);
+        if (pal.__length <= 1.15) return pal;
+      }
+      // Keep a random but simpler, continuous route even if the retries were extreme.
+      pal = [makeStop("coral"),makeStop("rose"),makeStop("lilac")];
+      return buildSmoothPalette(prepPalette(pal,"procedural"));
+    }
+    // Keep original source palettes and procedural route generator. Final colour
+    // sampling uses a smooth, variable-lightness perceptual curve for every worm.
+    function proceduralWormAlive() {
+      for (var i = 0; i < worms.length; i++) if (worms[i].pal && worms[i].pal.kind === "procedural") return true;
+      return false;
     }
 
     function setup() {
@@ -475,7 +762,8 @@
     }
 
     // A palette nobody on screen is wearing, so every worm is its own.
-    function freePalette() {
+    function freePalette(preferProcedural) {
+      if (preferProcedural) return generateProceduralPalette();
       var free = [];
       for (var i = 0; i < PALETTES.length; i++) {
         var used = false;
@@ -483,13 +771,18 @@
         if (!used) free.push(PALETTES[i]);
       }
       if (!free.length) free = PALETTES;
+      // Occasionally introduce a new procedural run even when one already exists.
+      if (Math.random() < 0.22) return generateProceduralPalette();
       return free[Math.floor(Math.random() * free.length)];
     }
 
     // The first worms are dealt out evenly around the clock, all circling the same way,
     // so they start as a calm carousel instead of piling up in the middle.
     var firstTurn = Math.random() < 0.5 ? 1 : -1, firstAngle = rand(0, Math.PI * 2);
-    function spawn(early, slot) {
+    function spawn(early, slot, forceProcedural) {
+      // Hard population ceiling from the reference: palette variations share these slots.
+      // Never spawn a separate worm just because a procedural palette is absent.
+      if (worms.length >= MAX) return;
       var r = rand(30, 60) * S;
       // Pick a starting spot well clear of every other worm (several tries, keeping the
       // roomiest), so two never appear on top of each other.
@@ -528,17 +821,21 @@
       var vx = Math.cos(aim) * v, vy = Math.sin(aim) * v;
       var seg = r * 0.42, nodes = [], sp = Math.sqrt(vx * vx + vy * vy) || 1;
       for (var i = 0; i < NODES; i++) nodes.push([x - vx / sp * seg * i, y - vy / sp * seg * i]);
+      var pal = freePalette(forceProcedural || !proceduralWormAlive());
+      paletteHC(pal,0);
       worms.push({
         x: x, y: y, vx: vx, vy: vy, r: r, m: r * r, seg: seg, nodes: nodes,
-        pal: freePalette(), born: now(), life: rand(90000, 200000) / SPEED, z: Math.random()
+        pal: pal, born: now(), life: rand(90000, 200000) / SPEED, z: Math.random()
       });
       worms.sort(function (a, b) { return a.z - b.z; });
     }
 
-    function step(dt) {
+    // Gravity is sampled at 30 Hz; acceleration ramps between consecutive samples.
+    function sampleGravity() {
       var n = worms.length, i, j, a, b, dx, dy, d2, d, f;
       for (i = 0; i < n; i++) {
         a = worms[i];
+        a.fromAx = a.ax; a.fromAy = a.ay;
         var bd = barDelta(a.x, a.y);
         dx = bd[0]; dy = bd[1];
         d2 = dx * dx + dy * dy + EPS * EPS;
@@ -560,11 +857,22 @@
           b.ax -= dx * f * a.m; b.ay -= dy * f * a.m;
         }
       }
-      var t = now();
       for (i = 0; i < n; i++) {
         a = worms[i];
+        if (!a.forceReady) { a.fromAx = a.ax; a.fromAy = a.ay; a.forceReady = true; }
+      }
+    }
+
+    // Integrate actual velocity and head position at 120 Hz (two half steps).
+    // Only the force is interpolated over the 30 Hz interval, not the head path.
+    function advanceMotion(dt, blend, t) {
+      var n = worms.length, i, a;
+      for (i = 0; i < n; i++) {
+        a = worms[i];
+        var ax = a.fromAx + (a.ax - a.fromAx) * blend;
+        var ay = a.fromAy + (a.ay - a.fromAy) * blend;
         var h0 = Math.atan2(a.vy, a.vx);
-        var nvx = a.vx + a.ax * dt, nvy = a.vy + a.ay * dt;
+        var nvx = a.vx + ax * dt, nvy = a.vy + ay * dt;
         var speed = Math.sqrt(nvx * nvx + nvy * nvy);
         // Gravity may bend the course, but only so far each moment.
         var turn = Math.atan2(nvy, nvx) - h0;
@@ -583,7 +891,7 @@
 
     // The body follows the head like a rope that can only bend so far at each joint,
     // so it curves gracefully and never folds back on itself.
-    var BEND = 0.32;   // radians per joint
+    var BEND = 0.32, BEND_C = Math.cos(BEND), BEND_S = Math.sin(BEND);   // radians per joint
     function follow(w) {
       var nodes = w.nodes;
       nodes[0][0] = w.x; nodes[0][1] = w.y;
@@ -593,10 +901,10 @@
         var p = nodes[i - 1], q = nodes[i];
         var dx = q[0] - p[0], dy = q[1] - p[1], d = Math.sqrt(dx * dx + dy * dy) || 1;
         dx /= d; dy /= d;
-        var ang = Math.atan2(px * dy - py * dx, px * dx + py * dy);
-        if (ang > BEND || ang < -BEND) {
-          var lim = ang > 0 ? BEND : -BEND, c = Math.cos(lim), s = Math.sin(lim);
-          dx = px * c - py * s; dy = px * s + py * c;
+        var dot=px*dx+py*dy;
+        if (dot < BEND_C) {
+          var sn=px*dy-py*dx>=0?BEND_S:-BEND_S;
+          dx=px*BEND_C-py*sn; dy=px*sn+py*BEND_C;
         }
         q[0] = p[0] + dx * w.seg;
         q[1] = p[1] + dy * w.seg;
@@ -610,8 +918,8 @@
     // on a little of their color. The result is blurred along the body and eased over
     // time, so it moves along the worm as soft rings of color rather than flickering
     // patches.
-    var tgt = [];
-    function tintWorm(w, dt) {
+    function sampleTint(w) {
+      var tgt = w.tintTarget || (w.tintTarget = []);
       var nodes = w.nodes, n = nodes.length, i, j, m, pass;
       if (!w.tint) { w.tint = []; for (i = 0; i < n; i++) w.tint.push([0, 0, 0, 0]); }
       for (i = 0; i < n; i++) {
@@ -631,10 +939,10 @@
             }
           }
         }
-        if (bestPal) bc = cachedPaletteColor(bestPal, bestT);
+        if (bestPal) bc = paletteHC(bestPal, bestT);
         var T = tgt[i], cur = w.tint[i];
         if (bc) { T[0] = bc[0]; T[1] = bc[1]; T[2] = bc[2]; }
-        else { T[0] = cur[0]; T[1] = cur[1]; T[2] = cur[2]; }   // fade out in the same color
+        else { var own=cur[3]>0.001?cur:paletteHC(w.pal,i/(n-1)); T[0]=own[0]; T[1]=own[1]; T[2]=own[2]; }
         T[3] = best;
       }
       // Blur along the body so each tint spreads into a soft band.
@@ -643,24 +951,29 @@
           var A = tgt[Math.max(i - 1, 0)], B = tgt[i], C = tgt[Math.min(i + 1, n - 1)];
           for (m = 0; m < 4; m++) B[m] = 0.25 * A[m] + 0.5 * B[m] + 0.25 * C[m];
         }
-      // Ease toward it: color shifts glide in and out over about a second.
-      var e = Math.min(1, 1.2 * dt);
+      // Preserve the original low-alpha colour seeding at target sampling time.
+      // Do not reset visible tints when the nearest neighbour changes.
       for (i = 0; i < n; i++) {
         var c2 = w.tint[i], T2 = tgt[i];
         if (c2[3] < 0.01) { c2[0] = T2[0]; c2[1] = T2[1]; c2[2] = T2[2]; }
-        for (m = 0; m < 4; m++) c2[m] += (T2[m] - c2[m]) * e;
+      }
+    }
+    function easeTint(w, e) {
+      if (!w.tintTarget) return;
+      for (var i = 0; i < w.tint.length; i++) {
+        var c = w.tint[i], target = w.tintTarget[i];
+        for (var m = 0; m < 4; m++) c[m] += (target[m] - c[m]) * e;
       }
     }
 
-    var pcol = [], prgb = [], pdist = [], pgrad = [], pwid = [], pux = [], puy = [];
+    var prgb = [], pdist = [], pgrad = [], pwid = [], pux = [], puy = [];
     var WL = document.createElement("canvas"), WM = document.createElement("canvas");   // a worm's color and shape layers
     var wl = WL.getContext("2d", CS), wm = WM.getContext("2d", CS);
-    var WHITE = [255, 255, 255]; WHITE.__ok = [1, 0, 0];
     var taper = [];
     var DROP = 1.4, BUSH = 0.8;               // droplet shape: higher DROP = fuller body; lower BUSH = bushier tail
     function drawWorm(w, alpha) {
       var nodes = w.nodes, n = nodes.length, i, s, c = 0;
-      if (!w.tint) tintWorm(w, 0);
+      if (!w.tint) sampleTint(w);
       // Smooth curve through the nodes (Catmull-Rom).
       for (i = 0; i < n - 1; i++) {
         var p0 = nodes[Math.max(i - 1, 0)], p1 = nodes[i], p2 = nodes[i + 1], p3 = nodes[Math.min(i + 2, n - 1)];
@@ -688,57 +1001,50 @@
       var bw = bx1 - bx0, bh = by1 - by0;
       if (bw <= 0 || bh <= 0) return;
 
-      // Work out the color at every point along the body first...
-      if (!w.cb || w.cb.length !== c) { w.cb = []; w.cr = []; w.cs = []; }
-      for (i = 0; i < c; i++) {
-        var k0 = pts[i][2], col = w.cb[i] || (w.cb[i] = cachedPaletteColor(w.pal, k0));   // the palette's color here never changes
-        // Blend in the eased proximity tint, interpolated smoothly between joints.
-        var f = k0 * (n - 1), i0 = Math.min(Math.floor(f), n - 1), i1 = Math.min(i0 + 1, n - 1), fr = f - i0;
-        var T0 = w.tint[i0], T1 = w.tint[i1], amt = T0[3] + (T1[3] - T0[3]) * fr;
-        if (!prgb[i]) prgb[i] = [0, 0, 0];
-        if (amt <= 0.001) {                    // untinted: reuse this point's finished color
-          if (!w.cr[i]) { w.cr[i] = toDisp(col, [0, 0, 0]); w.cs[i] = fmt(w.cr[i][0], w.cr[i][1], w.cr[i][2]); }
-          prgb[i][0] = w.cr[i][0]; prgb[i][1] = w.cr[i][1]; prgb[i][2] = w.cr[i][2]; pcol[i] = w.cs[i];
-        } else {
-          // The vivid lift fades in with the tint itself, so a pump starts from nothing
-          // and never draws a line where it begins.
-          var tinted = vivid(mixOK(col, mix(T0, T1, fr), amt * 0.6));
-          col = mixOK(col, tinted, Math.min(1, amt * 5));
-          col = mixOK(col, WHITE, amt * 0.15);
-          toDisp(col, prgb[i]);          // kept in display space, so blends below match exactly
-          pcol[i] = fmt(prgb[i][0], prgb[i][1], prgb[i][2]);
-        }
-        // distance along the body from the head
+      // The visible front tip, not the center of the head circle, is t=0.
+      // Reserve its share of the gradient length so the head uses real palette
+      // colors, not extrapolated/clipped colors that can make a visible cap.
+      var headK = 0.5 / (SUB * (n-1));
+      var headR = Math.max(0.6, 2*w.r*1.08*Math.pow(1-Math.pow(headK,DROP),BUSH))/2;
+      var headT = headR / (headR + w.seg*(n-1));
+      function shadedColor(col,T0,T1,fr,out) {
+        var amt=T0[3]+(T1[3]-T0[3])*fr;
+        // Preserve the familiar interaction strength, but move through the safe
+        // perceptual hue arc without changing the local palette lightness. No white lift.
+        var k=amt*0.6*Math.min(1,amt*5);
+        var h=col[1]+(T0[1]+(T1[1]-T0[1])*fr-col[1])*k;
+        var C=col[2]+(T0[2]+(T1[2]-T0[2])*fr-col[2])*k;
+        // A passing pale worm may shift hue, but should not bleach a vivid body.
+        C=Math.max(C,col[2]*(1-0.20*k));
+        return shadeHC(w.pal,col[0],h,C,out);
+      }
+      if (!w.headBase) w.headBase=paletteHC(w.pal,0);
+      if (!w.headRGB) w.headRGB=[];
+      var headRGB=shadedColor(w.headBase,w.tint[0],w.tint[0],0,w.headRGB);
+      if (!w.cb || w.cb.length!==c) { w.cb=[]; w.cr=[]; }
+      for (i=0;i<c;i++) {
+        var k0=pts[i][2], col=w.cb[i]||(w.cb[i]=paletteHC(w.pal,headT+(1-headT)*k0));
+        var f=k0*(n-1),i0=Math.min(Math.floor(f),n-1),i1=Math.min(i0+1,n-1),fr=f-i0;
+        var T0=w.tint[i0],T1=w.tint[i1],amt=T0[3]+(T1[3]-T0[3])*fr;
+        if (!prgb[i]) prgb[i]=[];
+        if (amt<=0.001) {
+          if (!w.cr[i]) w.cr[i]=shadeHC(w.pal,col[0],col[1],col[2],[]);
+          for(var ch=0;ch<6;ch++) prgb[i][ch]=w.cr[i][ch];
+        } else shadedColor(col,T0,T1,fr,prgb[i]);
         if (i === 0) pdist[0] = 0;
-        else { var ddx = pts[i][0] - pts[i - 1][0], ddy = pts[i][1] - pts[i - 1][1]; pdist[i] = pdist[i - 1] + Math.sqrt(ddx * ddx + ddy * ddy); }
+        else { var ddx = pts[i][0]-pts[i-1][0], ddy = pts[i][1]-pts[i-1][1]; pdist[i] = pdist[i-1]+Math.sqrt(ddx*ddx+ddy*ddy); }
       }
       function distanceIndex(d) {
-        var lo = 1, hi = c - 1;
-        while (lo < hi) {
-          var mid = (lo + hi) >> 1;
-          if (pdist[mid] < d) lo = mid + 1; else hi = mid;
-        }
+        var lo = 1, hi = c-1;
+        while (lo < hi) { var mid = (lo+hi)>>1; if (pdist[mid] < d) lo=mid+1; else hi=mid; }
         return lo;
       }
-      function colorAt3(d) {                  // as an [r, g, b] triple, for d inside the body
-        var j = distanceIndex(d);
-        var span = pdist[j] - pdist[j - 1], q = span > 0 ? Math.min(1, (d - pdist[j - 1]) / span) : 0;
-        var A = prgb[j - 1], B = prgb[j];
-        return [A[0] + (B[0] - A[0]) * q, A[1] + (B[1] - A[1]) * q, A[2] + (B[2] - A[2]) * q];
-      }
-      // The color at any distance along the body (blended between neighboring points).
       function colorAlong(d) {
-        if (d < 0) {
-          // In front of the head: carry the color's trend on through the rounded front,
-          // so the head shades smoothly instead of being one flat cap of color.
-          var back = colorAt3(-d), H = prgb[0], e = 0.8;
-          return fmt(H[0] + (H[0] - back[0]) * e, H[1] + (H[1] - back[1]) * e, H[2] + (H[2] - back[2]) * e);
-        }
-        if (d >= pdist[c - 1]) return pcol[c - 1];
-        var j = distanceIndex(d);
-        var span = pdist[j] - pdist[j - 1], q = span > 0 ? (d - pdist[j - 1]) / span : 0;
-        var A = prgb[j - 1], B = prgb[j];
-        return fmt(A[0] + (B[0] - A[0]) * q, A[1] + (B[1] - A[1]) * q, A[2] + (B[2] - A[2]) * q);
+        if (d <= -headR) return headRGB;
+        if (d < 0) return betweenHC(w.pal,headRGB,prgb[0],(d+headR)/headR,[]);
+        if (d >= pdist[c-1]) return prgb[c-1];
+        var j = distanceIndex(d), span = pdist[j]-pdist[j-1];
+        return betweenHC(w.pal,prgb[j-1],prgb[j],span>0?clamp((d-pdist[j-1])/span,0,1):0,[]);
       }
       // ...then stroke each piece with a gradient from one point's color to the next,
       // so color flows continuously along the worm with no visible steps. Each piece has
@@ -755,16 +1061,31 @@
         // down, the tail stays full and bushy, then curves in to a sharp tip.
         if (taper[i] === undefined) taper[i] = Math.pow(1 - Math.pow(k, DROP), BUSH);
         var lw = Math.max(0.6, 2 * w.r * 1.08 * taper[i]);
-        var ux = b[0] - a[0], uy = b[1] - a[1], ul = Math.sqrt(ux * ux + uy * uy);
+        var ux = b[0] - a[0], uy = b[1] - a[1], ul = pdist[i]-pdist[i-1];
         pwid[i] = 0;
         if (ul < 0.01) continue;
         ux /= ul; uy /= ul;
         var hw = lw / 2, L = ul + lw;
         var g = ctx.createLinearGradient(a[0] - ux * hw, a[1] - uy * hw, b[0] + ux * hw, b[1] + uy * hw);
-        g.addColorStop(0, colorAlong(pdist[i] + hw));
-        g.addColorStop(hw / L, pcol[i]);
-        g.addColorStop((hw + ul) / L, pcol[i - 1]);
-        g.addColorStop(1, colorAlong(pdist[i - 1] - hw));
+        var ca = colorAlong(pdist[i]+hw), cb = colorAlong(pdist[i-1]-hw);
+        g.addColorStop(0,fmt(ca[0],ca[1],ca[2]));
+        // For the first piece, retain the actual neighboring body samples inside
+        // its overlap. This makes the round head and adjoining body share the
+        // same longitudinal gradient instead of a separate semicircular fill.
+        if (i === 1) {
+          var prevC = ca, prevF = 0;
+          for (var jh = distanceIndex(pdist[i]+hw); jh >= 0; jh--) {
+            var ff = (pdist[i]+hw-pdist[jh])/L;
+            if (ff <= prevF || ff >= 1) continue;
+            addGradientSpan(g,prevF,ff,prevC,prgb[jh],w.pal);
+            prevF = ff; prevC = prgb[jh];
+          }
+          addGradientSpan(g,prevF,1,prevC,cb,w.pal);
+        } else {
+          addGradientSpan(g,0,hw/L,ca,prgb[i],w.pal);
+          addGradientSpan(g,hw/L,(hw+ul)/L,prgb[i],prgb[i-1],w.pal);
+          addGradientSpan(g,(hw+ul)/L,1,prgb[i-1],cb,w.pal);
+        }
         pgrad[i] = g; pwid[i] = lw; pux[i] = ux; puy[i] = uy;
       }
       // The worm is drawn on its own small layer, in two parts:
@@ -816,51 +1137,66 @@
       ctx.globalAlpha = 1;
     }
 
-    var renderError = false;
-    function frame() {
-      raf(frame);
-      if (document.hidden) return;
-      var t = now();
-      if (t - lastDraw < FRAME_MS) return;     // keep it calm and cheap
-      lastDraw = t;
-      var dt = Math.min((t - last) / 1000, 0.07) * SPEED;
-      if (t - lastMeasure > 2000) { measureBar(); lastMeasure = t; }   // the time's width changes a little
-      last = t;
-      step(dt / 2); step(dt / 2);
-
-      var reach = Math.sqrt(CX * CX + CY * CY);
-      for (var i = worms.length - 1; i >= 0; i--) {
-        var w = worms[i];
-        follow(w);
-        var dx = w.x - CX, dy = w.y - CY;
-        // Flung out? If it's still bound it will swing back in for another pass;
-        // only worms that have truly escaped (or gone very far) are let go.
-        var dd = Math.sqrt(dx * dx + dy * dy), bd2 = barDelta(w.x, w.y);
-        var db = Math.sqrt(bd2[0] * bd2[0] + bd2[1] * bd2[1]);
-        var energy = 0.5 * (w.vx * w.vx + w.vy * w.vy) - GM / Math.sqrt(db * db + EPS * EPS);
-        if (dd > reach * 2.4 || (dd > reach + w.r * 8 && energy > 0)) worms.splice(i, 1);
-      }
-      for (i = 0; i < worms.length; i++) tintWorm(worms[i], dt);
-      // Count who's actually on screen; if the stage is nearly empty, call someone in soon.
-      var onScreen = 0;
-      for (i = 0; i < worms.length; i++)
-        if (worms[i].x > -worms[i].r && worms[i].x < W + worms[i].r &&
-            worms[i].y > -worms[i].r && worms[i].y < H + worms[i].r) onScreen++;
-      if (onScreen < 3 && worms.length < MAX) nextSpawn = Math.min(nextSpawn, t + 1500 / SPEED);
-      if (t > nextSpawn) {
-        if (worms.length < MAX) spawn(false);
-        nextSpawn = t + rand(4000, 9000) * (0.3 + worms.length / MAX) / SPEED;
-      }
-
-      ctx.clearRect(0, 0, W, H);
-      try {
-        for (i = 0; i < worms.length; i++)
-          drawWorm(worms[i], clamp((t - worms[i].born) / 1500, 0, 1));
-      } catch (e) {
-        if (!renderError && window.console && console.error) console.error("Clock rendering:", e);
-        renderError = true;
-      }
+    // Direct display-synchronous motion. Never interpolate head or tail geometry.
+    // At 120Hz each callback integrates its actual elapsed time; on 60Hz or after
+    // a short missed frame, use bounded substeps and render the newest real state.
+    var MOTION_MS=1000/120, SAMPLE_MS=1000/30, sampleAge=SAMPLE_MS, lastCallback=null;
+    var renderError=false, revealed=false;
+    function mono(){return window.performance&&performance.now?performance.now():now();}
+    function resetTiming(){
+      lastCallback=null; sampleAge=SAMPLE_MS;
+      for(var i=0;i<worms.length;i++) worms[i].forceReady=false;
     }
+    function slowTasks(t){
+      var reach=Math.sqrt(CX*CX+CY*CY), i,w;
+      for(i=worms.length-1;i>=0;i--){
+        w=worms[i]; var dx=w.x-CX,dy=w.y-CY,dd=Math.sqrt(dx*dx+dy*dy),bd=barDelta(w.x,w.y);
+        var db=Math.sqrt(bd[0]*bd[0]+bd[1]*bd[1]);
+        var energy=0.5*(w.vx*w.vx+w.vy*w.vy)-GM/Math.sqrt(db*db+EPS*EPS);
+        if(dd>reach*2.4||(dd>reach+w.r*8&&energy>0)) worms.splice(i,1);
+      }
+      var onScreen=0;
+      for(i=0;i<worms.length;i++) if(worms[i].x>-worms[i].r&&worms[i].x<W+worms[i].r&&worms[i].y>-worms[i].r&&worms[i].y<H+worms[i].r) onScreen++;
+      if(onScreen<3&&worms.length<MAX) nextSpawn=Math.min(nextSpawn,t+1500/SPEED);
+      if(t>nextSpawn){
+        if(worms.length<MAX) spawn(false,null,!proceduralWormAlive());
+        nextSpawn=t+rand(4000,9000)*(0.3+worms.length/MAX)/SPEED;
+      }
+      sampleGravity();
+      for(i=0;i<worms.length;i++) sampleTint(worms[i]);
+    }
+    function simulate(t,ms){
+      if(sampleAge>=SAMPLE_MS-0.0001){
+        sampleAge=Math.max(0,sampleAge-SAMPLE_MS); slowTasks(t);
+      }
+      var dt=ms/1000*SPEED;
+      // Gravity changes smoothly over a 30Hz interval; the actual trajectory is
+      // integrated at the display rate. One motion integration is sufficient here.
+      advanceMotion(dt,clamp((sampleAge+ms*0.5)/SAMPLE_MS,0,1),t);
+      var e=1-Math.exp(-1.22466*dt);
+      for(var i=0;i<worms.length;i++) { follow(worms[i]); easeTint(worms[i],e); }
+      sampleAge+=ms;
+    }
+    function frame(stamp){
+      raf(frame);
+      if(document.hidden){lastCallback=null;return;}
+      var t=now(),ts=typeof stamp==="number"?stamp:mono();
+      var elapsed=lastCallback===null?0:ts-lastCallback;
+      lastCallback=ts;
+      if(elapsed<0||elapsed>250){elapsed=0;sampleAge=SAMPLE_MS;for(var j=0;j<worms.length;j++) worms[j].forceReady=false;}
+      if(!revealed){revealed=true;cv.style.opacity="1";revealClock();}
+      if(t-lastMeasure>2000){measureBar();lastMeasure=t;}
+      // No accumulator/interpolation: substep real elapsed time. A 10% tolerance
+      // prevents tiny timestamp fluctuations at 120Hz from doubling the work.
+      elapsed=Math.min(elapsed,MOTION_MS*4);
+      var count=Math.max(1,Math.ceil(elapsed/(MOTION_MS*1.10))), dt=elapsed/count;
+      if(elapsed>0) for(var k=0;k<count;k++) simulate(t,dt);
+      ctx.clearRect(0,0,W,H);
+      try{
+        for(var i=0;i<worms.length;i++) drawWorm(worms[i],clamp((t-worms[i].born)/1500,0,1));
+      }catch(e){if(!renderError&&window.console&&console.error) console.error("Clock rendering:",e);renderError=true;}
+    }
+    if(document.addEventListener) document.addEventListener("visibilitychange",resetTiming,false);
 
     var resizeTimer = null;
     function onResize() {
@@ -873,21 +1209,19 @@
           var w = worms[i];
           w.x += sx; w.y += sy;
           for (var k = 0; k < w.nodes.length; k++) { w.nodes[k][0] += sx; w.nodes[k][1] += sy; }
+          w.forceReady=false;
         }
+        sampleAge=SAMPLE_MS;
       }, 200);
     }
 
     function begin() {
       document.body.insertBefore(cv, document.body.firstChild);
       setup();
-      last = lastDraw = now();
-      spawn(true, 0); spawn(true, 1); spawn(true, 2); spawn(true, 3);
-      nextSpawn = last + 8000 / SPEED;
+      for (var gr=0;gr<=LROWS;gr++) gamutFor(gr);
+      spawn(true, 0, true); spawn(true, 1, false); spawn(true, 2, false); spawn(true, 3, false);
+      nextSpawn = now() + 8000 / SPEED;
       raf(frame);
-      setTimeout(function () {
-        cv.style.opacity = "1";
-        revealClock();
-      }, 50);
       if (window.addEventListener) window.addEventListener("resize", onResize, false);
     }
 
