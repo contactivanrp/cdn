@@ -10,6 +10,32 @@
 <!-- Outfit Medium (500) from Google Fonts; old browsers are served a TTF they can read. -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Outfit:500">
 <style>
+  /* The frosted dot is the only cursor inside Aster. */
+  html, body, html * { cursor: none !important; }
+  #aster-cursor {
+    display: block;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 650ms cubic-bezier(0.22,0.61,0.36,1), visibility 0s 650ms;
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: rgba(255,220,233,0.24);
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+    pointer-events: none;
+    z-index: 2147483647;
+    transform: translate(-50%, -50%);
+    will-change: transform;
+  }
+  .aster-dot-active #aster-cursor {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity 240ms cubic-bezier(0.22,0.61,0.36,1), visibility 0s;
+  }
   html, body {
     margin: 0;
     padding: 0;
@@ -227,19 +253,78 @@
   };
   keepAwake();
 
-  // Hide the mouse cursor until it moves, then hide it again after 2s of stillness.
-  var cursorTimer = null;
-  var cursorShown = true;
-  function hideCursor() {
-    root.style.cursor = "none";
-    cursorShown = false;
-  }
-  document.onmousemove = function () {
-    if (!cursorShown) { root.style.cursor = ""; cursorShown = true; }
-    clearTimeout(cursorTimer);
-    cursorTimer = setTimeout(hideCursor, 2000);
-  };
-  hideCursor();
+  // The visible dot tracks the real hotspot directly. The kinetic spring below
+  // is only a virtual pursuit target for worms; no native cursor is shown.
+  var asterCursorPosition = null;
+  (function () {
+    if (!window.PointerEvent || !root.classList || !document.addEventListener) return;
+    if (/Kindle|Silk|Kobo|Nook/i.test(navigator.userAgent || "")) return;
+    var dot = document.createElement("div");
+    dot.id = "aster-cursor";
+    dot.setAttribute("aria-hidden", "true");
+    document.body.appendChild(dot);
+    var x=0,y=0,tx=0,ty=0,vx=0,vy=0,active=false,request=0,last=null;
+    var kind=null, owner=null, idleTimer=null;
+    var raf=window.requestAnimationFrame || window.webkitRequestAnimationFrame;
+    function paint(){
+      dot.style.transform="translate3d("+(tx-10)+"px,"+(ty-10)+"px,0)";
+    }
+    // Idle opacity is independent of pointer coordinates. The worm keeps
+    // its original eased pursuit target even when the visible dot fades.
+    asterCursorPosition=function(id){return active&&(kind==="mouse"||owner===id)?{x:x,y:y}:null;};
+    function fade(){clearTimeout(idleTimer);idleTimer=null;root.classList.remove("aster-dot-active");}
+    function wake(){
+      root.classList.add("aster-dot-active");
+      clearTimeout(idleTimer);idleTimer=setTimeout(fade,1450);
+    }
+    function hide(){
+      fade();active=false;kind=null;owner=null;last=null;vx=vy=0;
+      if(request&&window.cancelAnimationFrame)window.cancelAnimationFrame(request);
+      request=0;
+    }
+    function animate(t){
+      request=0;if(!active)return;
+      // Analytic lightly underdamped spring: a weightless glide that keeps
+      // momentum through turns, with a small, controlled overshoot at rest.
+      var dt=last===null?1/120:Math.max(0,(t-last)/1000);last=t;
+      var omega=13.5,zeta=0.76,damping=omega*zeta,freq=omega*Math.sqrt(1-zeta*zeta);
+      var dx=x-tx,dy=y-ty,decay=Math.exp(-damping*dt);
+      var c=Math.cos(freq*dt),sn=Math.sin(freq*dt);
+      var bx=(vx+damping*dx)/freq,by=(vy+damping*dy)/freq;
+      x=tx+(dx*c+bx*sn)*decay;y=ty+(dy*c+by*sn)*decay;
+      vx=(vx*c-(damping*vx+omega*omega*dx)/freq*sn)*decay;
+      vy=(vy*c-(damping*vy+omega*omega*dy)/freq*sn)*decay;
+      // Keep the virtual pursuit target within the viewport, without reflecting at edges.
+      var xmax=Math.max(0,window.innerWidth-0.01),ymax=Math.max(0,window.innerHeight-0.01);
+      if(x<0){x=0;vx=Math.max(0,vx);}else if(x>xmax){x=xmax;vx=Math.min(0,vx);}
+      if(y<0){y=0;vy=Math.max(0,vy);}else if(y>ymax){y=ymax;vy=Math.min(0,vy);}
+      if(Math.hypot(tx-x,ty-y)<0.025&&Math.hypot(vx,vy)<0.5){x=tx;y=ty;vx=vy=0;last=null;return;}
+      request=raf(animate);
+    }
+    function move(e){
+      var type=e.pointerType;
+      if(type!=="mouse"&&type!=="touch"&&type!=="pen")return;
+      if(e.clientX<0||e.clientY<0||e.clientX>=window.innerWidth||e.clientY>=window.innerHeight){
+        if(type==="mouse"&&kind==="mouse")hide();return;
+      }
+      if(type!=="mouse"&&e.type!=="pointerdown"&&owner!==e.pointerId)return;
+      var changed=!active||kind!==type||(type!=="mouse"&&owner!==e.pointerId);
+      var moved=changed||Math.hypot(e.clientX-tx,e.clientY-ty)>0.05;
+      tx=e.clientX;ty=e.clientY;
+      if(changed||e.type==="pointerdown"){x=tx;y=ty;vx=vy=0;active=true;kind=type;owner=e.pointerId;last=null;}
+      paint();
+      if(moved||e.type==="pointerdown"||e.type==="pointerup")wake();
+      if(!raf){x=tx;y=ty;return;}
+      if(!request&&(x!==tx||y!==ty||vx!==0||vy!==0))request=raf(animate);
+    }
+    document.addEventListener("pointermove",move,{passive:true});
+    document.addEventListener("pointerdown",move,{passive:true});
+    document.addEventListener("pointerup",move,{passive:true});
+    document.addEventListener("pointerout",function(e){if(e.pointerType==="mouse"&&!e.relatedTarget&&kind==="mouse")hide();},false);
+    document.addEventListener("pointercancel",function(e){if(e.pointerId===owner)hide();},false);
+    window.addEventListener("blur",hide,false);
+    document.addEventListener("visibilitychange",function(){if(document.hidden)hide();},false);
+  })();
 
   size();
   tick();
@@ -744,7 +829,7 @@
     // Keep original source palettes and procedural route generator. Final colour
     // sampling uses a smooth, variable-lightness perceptual curve for every worm.
     function proceduralWormAlive() {
-      for (var i = 0; i < worms.length; i++) if (worms[i].pal && worms[i].pal.kind === "procedural") return true;
+      for (var i = 0; i < worms.length; i++) if (!worms[i].manual && worms[i].pal && worms[i].pal.kind === "procedural") return true;
       return false;
     }
 
@@ -766,13 +851,20 @@
       EPS = 260 * S;             // wide and shallow: no pit in the middle to fall into
     }
 
-    // A palette nobody on screen is wearing, so every worm is its own.
+    // The automatic population has its own slots and palette policy. Manual worms
+    // participate in the same physics and drawing, but never use automatic slots.
+    function autoCount() {
+      var n=0;
+      for(var i=0;i<worms.length;i++) if(!worms[i].manual) n++;
+      return n;
+    }
+    // A palette nobody in the automatic population is wearing.
     function freePalette(preferProcedural) {
       if (preferProcedural) return generateProceduralPalette();
       var free = [];
       for (var i = 0; i < PALETTES.length; i++) {
         var used = false;
-        for (var j = 0; j < worms.length; j++) if (worms[j].pal === PALETTES[i]) used = true;
+        for (var j = 0; j < worms.length; j++) if (!worms[j].manual && worms[j].pal === PALETTES[i]) used = true;
         if (!used) free.push(PALETTES[i]);
       }
       if (!free.length) free = PALETTES;
@@ -787,7 +879,7 @@
     function spawn(early, slot, forceProcedural) {
       // Hard population ceiling from the reference: palette variations share these slots.
       // Never spawn a separate worm just because a procedural palette is absent.
-      if (worms.length >= MAX) return;
+      if (autoCount() >= MAX) return;
       var r = rand(30, 60) * S;
       // Pick a starting spot well clear of every other worm (several tries, keeping the
       // roomiest), so two never appear on top of each other.
@@ -798,13 +890,17 @@
           f0 = rand(0.5, 0.75);
           cx0 = CX + Math.cos(ca) * CX * f0; cy0 = CY + Math.sin(ca) * CY * f0;
         } else {
-          // Just past the nearest edge (an ellipse hugging the screen), not out in the
-          // far corners, so every newcomer properly crosses the view.
+          // Intersect a ray with the expanded rectangular viewport, not an ellipse
+          // (whose diagonal points can actually be visible). The entire round head
+          // begins outside the view, with room for antialiasing.
           ca = rand(0, Math.PI * 2);
-          cx0 = CX + Math.cos(ca) * (CX + r * 3); cy0 = CY + Math.sin(ca) * (CY + r * 3);
+          var ux0=Math.cos(ca),uy0=Math.sin(ca),margin=r*1.5+4;
+          var edge=Math.min((CX+margin)/Math.max(1e-9,Math.abs(ux0)),(CY+margin)/Math.max(1e-9,Math.abs(uy0)));
+          cx0=CX+ux0*edge;cy0=CY+uy0*edge;
         }
         gap = 1e9;
         for (j0 = 0; j0 < worms.length; j0++) {
+          if (worms[j0].manual) continue;
           var gx = worms[j0].x - cx0, gy = worms[j0].y - cy0;
           gap = Math.min(gap, Math.sqrt(gx * gx + gy * gy) - (worms[j0].r + r) * 5);
         }
@@ -822,6 +918,10 @@
         // swings around rather than straight through, slower than escape speed so it stays.
         v = Math.sqrt(2 * GM / Math.sqrt(D * D + EPS * EPS)) * rand(0.5, 0.68);
         aim = ang + Math.PI + (Math.random() < 0.5 ? 1 : -1) * rand(0.12, 0.38);
+        // Keep the initial tail on the outside of the entry edge too.
+        var inwardX=(x<0&&Math.cos(aim)>0)||(x>W&&Math.cos(aim)<0);
+        var inwardY=(y<0&&Math.sin(aim)>0)||(y>H&&Math.sin(aim)<0);
+        if(!inwardX&&!inwardY)aim=ang+Math.PI;
       }
       var vx = Math.cos(aim) * v, vy = Math.sin(aim) * v;
       var seg = r * 0.42, nodes = [], sp = Math.sqrt(vx * vx + vy * vy) || 1;
@@ -830,9 +930,312 @@
       paletteHC(pal,0);
       worms.push({
         x: x, y: y, vx: vx, vy: vy, r: r, m: r * r, seg: seg, nodes: nodes,
-        pal: pal, born: now(), life: rand(90000, 200000) / SPEED, z: Math.random()
+        pal: pal, startup: !!early, born: now(), life: rand(90000, 200000) / SPEED, z: Math.random()
       });
       worms.sort(function (a, b) { return a.z - b.z; });
+    }
+
+    // User launches share normal geometry, palettes, gravity, tint and escape rules.
+    // No limit or change to the automatic spawn timer. Position is the press point.
+    function spawnManual(x,y,aim,speed) {
+      var r=rand(30,60)*S, seg=r*0.42, nodes=[], tint=[], target=[];
+      var ux=Math.cos(aim), uy=Math.sin(aim);
+      var pal=Math.random()<0.5?generateProceduralPalette():PALETTES[Math.floor(Math.random()*PALETTES.length)];
+      paletteHC(pal,0);
+      for(var i=0;i<NODES;i++) {
+        nodes.push([x-ux*seg*i,y-uy*seg*i]);
+        var col=paletteHC(pal,i/(NODES-1));
+        tint.push([col[0],col[1],col[2],0]);
+        target.push([col[0],col[1],col[2],0]);
+      }
+      speed=clamp(speed,VMIN,VMAX);
+      var w={manual:true,x:x,y:y,vx:ux*speed,vy:uy*speed,r:r,m:r*r,seg:seg,nodes:nodes,
+        pal:pal,born:now(),life:rand(90000,200000)/SPEED,z:Math.random(),
+        ax:0,ay:0,fromAx:0,fromAy:0,forceReady:false,tint:tint,tintTarget:target,
+        dragging:false,turnCarry:0};
+      worms.push(w);
+      worms.sort(function(a,b){return a.z-b.z;});
+      return w;
+    }
+
+    // One independent gesture per pointer. A worm appears on pointer-down,
+    // follows the pointer while held, then launches with momentum and turning
+    // inferred from the recent path.
+    var activePointers = {};
+    function angleDiff(a,b){
+      var d = a - b;
+      while (d > Math.PI) d -= Math.PI * 2;
+      while (d < -Math.PI) d += Math.PI * 2;
+      return d;
+    }
+    function addPoint(g,x,y,t) {
+      g.x=x; g.y=y;
+      var p=g.points, last=p[p.length-1];
+      t=Math.max(t,last[2]);
+      var delta=Math.hypot(x-last[0],y-last[1]);
+      if(delta>0.5) { g.lastMove=t; g.gestureDistance=(g.gestureDistance||0)+delta; }
+      if(t===last[2]) p[p.length-1]=[x,y,t]; else p.push([x,y,t]);
+      while(p.length>2 && p[1][2]<t-900) p.shift();
+      while(p.length>240) p.shift();
+    }
+    function pathAt(g,t) {
+      var p=g.points, i=p.length-1;
+      if(t>=p[i][2]) return p[i];
+      while(i>0 && p[i-1][2]>t) i--;
+      if(i===0 || t<=p[0][2]) return p[0];
+      var a=p[i-1],b=p[i],f=clamp((t-a[2])/Math.max(0.001,b[2]-a[2]),0,1);
+      return [a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f,t];
+    }
+    // A distance-resampled path makes the same tangent/arc estimator useful for
+    // dragging and release. A slowing pointer still contributes its final arc.
+    function gestureMotion(g,t) {
+      var p=g.points,quiet=Math.max(0,t-g.lastMove),end=p.length-1;
+      var spacing=Math.max(5,10*S), q=[p[end]], remain=spacing;
+      var x=p[end][0],y=p[end][1],tm=p[end][2];
+      for(var i=end-1;i>=0&&q.length<23;i--){
+        var a=p[i],dx=a[0]-x,dy=a[1]-y,d=Math.hypot(dx,dy);
+        while(d>=remain&&q.length<23){
+          var f=remain/d; x+=dx*f;y+=dy*f;tm+=(a[2]-tm)*f;
+          q.push([x,y,tm]);remain=spacing;dx=a[0]-x;dy=a[1]-y;d=Math.hypot(dx,dy);
+        }
+        remain-=d;x=a[0];y=a[1];tm=a[2];
+      }
+      if(q.length<2)return {heading:g.heading,speed:0,omega:0};
+      var hs=[],vel=[];
+      // Overlapping 2-step chords suppress small input zigzags.
+      for(i=0;i<q.length-1;i++){
+        var j=Math.min(i+2,q.length-1),aa=q[j],bb=q[i];
+        hs.push(Math.atan2(bb[1]-aa[1],bb[0]-aa[0]));
+        vel.push(Math.hypot(bb[0]-aa[0],bb[1]-aa[1])*1000/Math.max(8,bb[2]-aa[2]));
+      }
+      var sign=0,sum=0,weight=0,used=0,sweep=0;
+      for(i=0;i+2<hs.length;i++){
+        var d=angleDiff(hs[i],hs[i+2])/2;
+        if(Math.abs(d)<0.045){if(i>=3&&!sign)break;continue;}
+        var sg=d>0?1:-1;
+        if(!sign){if(i>3)break;sign=sg;}
+        if(sg!==sign){if(Math.abs(d)>0.075)break;continue;}
+        // Look further back for evidence of a sustained arc, but keep the
+        // actual curvature estimate weighted toward its most recent portion.
+        if(i<9){var wt=Math.exp(-i*0.22);sum+=clamp(d,-0.7,0.7)*wt;weight+=wt;}
+        sweep+=Math.min(Math.abs(d),0.7);used=i+1;
+      }
+      var curve=weight?sum/weight:0;
+      var n=Math.min(vel.length,Math.max(3,Math.min(9,used+3))),speeds=vel.slice(0,n).sort(function(a,b){return a-b;});
+      var speed=speeds[Math.floor((speeds.length-1)*0.7)];
+      var freshness=1-clamp((quiet-160)/230,0,1);
+      // A chord is centred behind the endpoint; correct toward the tip tangent.
+      return {heading:hs[0]+curve*(q.length>2?1:0.5),speed:speed*freshness,
+        omega:clamp(curve*speed/spacing,-6,6)*freshness,
+        curvature:curve/spacing,arcSweep:sweep*freshness,arcSamples:used};
+    }
+    // The rendered front direction is used for a continuous release heading.
+    function tipRadius(w) {
+      var k=0.5/(SUB*(w.nodes.length-1));
+      return Math.max(0.6,2*w.r*1.08*Math.pow(1-Math.pow(k,DROP),BUSH))/2;
+    }
+    function frontDirection(w) {
+      var a=w.nodes[0], b=w.nodes[1], c=w.nodes[2], u=1/SUB;
+      var dx=0.5*((b[0]-a[0])*u+(4*b[0]-3*a[0]-c[0])*u*u+(2*a[0]-3*b[0]+c[0])*u*u*u);
+      var dy=0.5*((b[1]-a[1])*u+(4*b[1]-3*a[1]-c[1])*u*u+(2*a[1]-3*b[1]+c[1])*u*u*u);
+      var d=Math.sqrt(dx*dx+dy*dy)||1;
+      return [-dx/d,-dy/d];
+    }
+    // A quadratic Bezier soft knee: identity for ordinary bends, then a
+    // continuously decreasing slope into the physical limit. No hard corner
+    // in the response when a fast/tight gesture reaches maximum curvature.
+    function easedBend(value,limit,kneeFraction) {
+      var a=Math.abs(value), knee=limit*kneeFraction;
+      if(a<=knee)return value;
+      var range=limit-knee, u=clamp((a-knee)/(2*range),0,1);
+      return (value<0?-1:1)*(knee+range*u*(2-u));
+    }
+    // The head pursues a virtual nose point, but each link retains its own
+    // world-space position. Move the head through its real path in short
+    // distance steps; the free-swimming body then follows those steps.
+    function initSwimPath(g) {
+      var w=g.worm;
+      g.noseOffset=tipRadius(w)*1.10;
+      g.anchorX=w.x+Math.cos(g.heading)*g.noseOffset;
+      g.anchorY=w.y+Math.sin(g.heading)*g.noseOffset;
+      g.pursuitVX=0;g.pursuitVY=0;
+    }
+    function swimBody(g,dt,speed,h) {
+      var w=g.worm,n=w.nodes;
+      // Passive fixed-length trailing only: no tail spring, bend diffusion,
+      // straightening force or secondary reconstruction of the whole body.
+      // Each joint follows its predecessor from its own previous position.
+      n[0][0]=w.x;n[0][1]=w.y;
+      var prev=h;
+      for(var i=1;i<n.length;i++){
+        var p=n[i-1],q=n[i],dx=p[0]-q[0],dy=p[1]-q[1];
+        var desired=Math.hypot(dx,dy)>0.0001?Math.atan2(dy,dx):prev;
+        var bend=easedBend(angleDiff(desired,prev),BEND,0.90);
+        var angle=prev+bend;
+        q[0]=p[0]-Math.cos(angle)*w.seg;q[1]=p[1]-Math.sin(angle)*w.seg;
+        prev=angle;
+      }
+    }
+    function updateDraggedWorm(g,dt,t) {
+      var w=g.worm;if(!w)return;
+      dt=clamp(dt,0.001,0.1);t=t===undefined?mono():t;
+      if(g.anchorX===undefined)initSwimPath(g);
+      // The cursor is an attraction target, not a position constraint. A fish
+      // can only travel forward along its heading, even during a fast reversal.
+      var target=pathAt(g,t-22),tx=target[0],ty=target[1];
+      var h=g.heading, speed=g.swimSpeed||0, omega=g.swimOmega||0;
+      // Match the normal body's tightest circular bend: each link is a chord
+      // subtending BEND radians. Do not impose a wider drag-only radius.
+      var off=g.noseOffset, radius=w.seg/(2*Math.sin(BEND*0.5));
+      // Small time steps AND small travelled distances protect the body at high
+      // velocity. Never move the nose sideways then repair the body afterwards.
+      var steps=Math.max(1,Math.min(48,Math.ceil(Math.max(dt*120,speed*dt/Math.max(0.5,w.seg*0.24)))));
+      var ds=dt/steps;
+      for(var k=0;k<steps;k++){
+        var dx=tx-w.x,dy=ty-w.y,dist=Math.hypot(dx,dy);
+        var error=dist>0.5*S?angleDiff(Math.atan2(dy,dx),h):0;
+        if(Math.abs(error)>Math.PI-0.12&&g.turnSign)error=Math.abs(error)*g.turnSign;
+        var alignment=0.5+0.5*Math.cos(error);
+        var gap=Math.max(0,dist-off);
+        // Elastic distance response, with no global drag-speed ceiling.
+        // Backward targets cause a wide corrective turn instead of a sideways
+        // pull. Smooth braking prevents the speed/turn-radius runaway loop.
+        // Lower approach gain starts braking earlier, while the far-field
+        // gain retains the lively, uncapped catch-up speed.
+        var gain=2.7+5.8*ease01(gap/(off*5));
+        var desiredSpeed=gap*gain*(0.12+0.88*alignment*alignment);
+        // Two critically damped speed stages give acceleration a continuous
+        // onset and release, even when the pointer jumps or reverses.
+        // Exact time-based update for a constant command over this substep.
+        var command=g.speedCommand===undefined?speed:g.speedCommand;
+        var tau=0.105+0.025*ease01(gap/(off*5));
+        var u=ds/tau, decay=Math.exp(-u);
+        speed=Math.max(0,desiredSpeed+((speed-desiredSpeed)+(command-desiredSpeed)*u)*decay);
+        g.speedCommand=desiredSpeed+(command-desiredSpeed)*decay;
+        // Preserve normal low-speed steering. At higher swimming speeds, the
+        // angular rate may rise with speed, so the spatial turning radius
+        // does not expand into a wide orbit. Keep the normal joint-bend limit.
+        var spatialLimit=Math.max(1.25,speed/radius);
+        var fastTurn=ease01((spatialLimit-TURN)/(TURN*0.8));
+        var turnLimit=Math.min(spatialLimit,TURN+Math.max(0,spatialLimit-TURN)*fastTurn);
+        var turnDemand=easedBend(Math.abs(error)*1.7,1,0.60);
+        var desiredOmega=turnLimit*(error<0?-1:1)*turnDemand*ease01(dist/Math.max(1,off*0.45));
+        // A small, eased reduction in angular response time at high speed
+        // helps the fish commit to the new arc instead of trailing in a loop.
+        omega+=(desiredOmega-omega)*(1-Math.exp(-ds/(0.095-0.035*fastTurn)));
+        var turn=clamp(omega*ds,-turnLimit*ds,turnLimit*ds);
+        if(turn*error>0&&Math.abs(turn)>Math.abs(error)){turn=error;omega=turn/ds;}
+        if(Math.abs(turn)>0.0001)g.turnSign=turn>0?1:-1;
+        // Integrate the arc itself: displacement follows the midpoint tangent.
+        var half=turn*0.5, length=speed*ds*(Math.abs(half)>1e-6?Math.sin(half)/half:1);
+        w.x+=Math.cos(h+half)*length;w.y+=Math.sin(h+half)*length;
+        h+=turn;g.heading=h;
+        swimBody(g,ds,speed,h);
+      }
+      g.anchorX=w.x+Math.cos(h)*off;g.anchorY=w.y+Math.sin(h)*off;
+      g.swimOmega=omega;g.swimSpeed=speed;g.dragSpeed=speed/SPEED;
+      w.vx=Math.cos(h)*g.dragSpeed;w.vy=Math.sin(h)*g.dragSpeed;g.lastUpdate=t;
+    }
+    function releaseGesture(g,x,y,t,cancelled) {
+      if(!g||!g.worm)return;
+      addPoint(g,x,y,t);
+      var w=g.worm;
+      // Keep the last rendered pose on release. Use the full gesture history
+      // for momentum, not a forced catch-up to the raw release coordinates.
+      var m=gestureMotion(g,t),dir=frontDirection(w),h=Math.atan2(dir[1],dir[0]);
+      w.dragging=false;delete w.pointerId;
+      // Held and released worms share the same physical bend limit.
+      delete w.releaseBend;
+      var moving=m.speed>Math.max(10,10*S);
+      // Hand off the actual rendered head speed without a launch multiplier
+      // or upper clamp. Raw gesture history still controls the intended arc.
+      // A true stationary tap keeps its gentle natural launch.
+      var dragged=(g.gestureDistance||0)>Math.max(5,8*S);
+      var carried=Number.isFinite(g.dragSpeed)?g.dragSpeed:0;
+      var speed=dragged||carried>VMIN?Math.max(VMIN,carried):rand(140,250)*S;
+      if(cancelled)speed=VMIN;
+      if(speed>VMAX){w.releaseSpeedExtra=speed-VMAX;w.releaseDistance=0;}
+      w.vx=Math.cos(h)*speed;w.vy=Math.sin(h)*speed;
+      var turn=moving?clamp(m.omega,-6,6):0;
+      // A tap or nearly straight gesture gets a gentle random arc. Blend out
+      // this variation as measured curvature becomes meaningful; keep intentional
+      // C/S curves and their direction unchanged.
+      var mixTurn=1-clamp(Math.abs(turn)/0.8,0,1);
+      mixTurn=mixTurn*mixTurn*(3-2*mixTurn);
+      var naturalTurn=(Math.random()<0.5?-1:1)*rand(0.85,1.65);
+      w.turnCarry=cancelled?0:turn+naturalTurn*mixTurn;
+      // Join the measured release tangent continuously, then fade into gravity.
+      w.releaseAlign=!cancelled&&moving?angleDiff(m.heading,h):0;
+      w.releaseAge=0;
+      // A deliberate curve carries a spatial turning radius, not merely a
+      // rapidly decaying angular impulse. A coherent circular gesture can
+      // complete another lap before the usual gravity takes over.
+      if(!cancelled&&moving&&m.arcSamples>=3&&m.arcSweep>0.28&&Math.abs(m.curvature)>0.00001){
+        var confidence=ease01((m.arcSweep-0.28)/0.95);
+        var radius=Math.max(1/Math.abs(m.curvature),w.seg/BEND*1.5,speed/6);
+        w.releaseArc={sign:m.curvature<0?-1:1,radius:radius,sweep:0,age:0,
+          hold:0.55+confidence*(Math.PI*2-0.55),fade:0.9+confidence*1.2,
+          strength:0.70+0.29*confidence};
+      }
+      if(!cancelled){keepAwake();goFullscreen();}
+    }
+    function installLaunchGestures() {
+      if(!window.PointerEvent || !document.addEventListener) return;
+      root.style.touchAction="none";
+      document.onclick=null;
+      function down(e) {
+        if(e.button!==0 || activePointers[e.pointerId]) return;
+        var t=mono(), x=clamp(e.clientX,0,W), y=clamp(e.clientY,0,H);
+        var mouse=e.pointerType==="mouse",dot=asterCursorPosition?asterCursorPosition(e.pointerId):null;
+        var px=dot?clamp(dot.x,0,W):x,py=dot?clamp(dot.y,0,H):y;
+        var aim = rand(0, Math.PI * 2);
+        var w = spawnManual(px, py, aim, rand(VMIN * 0.55, VMIN * 0.9));
+        var g = activePointers[e.pointerId] = {x:x,y:y,t:t,points:[[x,y,t]],worm:w,mouse:mouse,
+          heading:aim,targetX:px,targetY:py,swimSpeed:0,lastUpdate:t,lastMove:t};
+        w.dragging = true; w.pointerId = e.pointerId;
+        var nose=tipRadius(w)*1.10, sx=-Math.cos(aim)*nose, sy=-Math.sin(aim)*nose;
+        w.x+=sx;w.y+=sy;
+        for(var j=0;j<w.nodes.length;j++){w.nodes[j][0]+=sx;w.nodes[j][1]+=sy;}
+        initSwimPath(g);
+        try { e.target.setPointerCapture(e.pointerId); } catch(err) {}
+        keepAwake();
+      }
+      function move(e) {
+        var g=activePointers[e.pointerId]; if(!g) return;
+        var t=mono(), events=e.getCoalescedEvents?e.getCoalescedEvents():[], base=e.timeStamp;
+        for(var i=0;i<events.length;i++) {
+          var a=events[i], stamp=t+clamp(a.timeStamp-base,-100,0);
+          addPoint(g,clamp(a.clientX,0,W),clamp(a.clientY,0,H),stamp);
+        }
+        addPoint(g,clamp(e.clientX,0,W),clamp(e.clientY,0,H),t);
+      }
+      function release(e) {
+        var g=activePointers[e.pointerId]; if(!g) return;
+        delete activePointers[e.pointerId];
+        releaseGesture(g, clamp(e.clientX,0,W), clamp(e.clientY,0,H), mono(), false);
+      }
+      function cancel(e) {
+        var g=activePointers[e.pointerId]; if(!g) return;
+        delete activePointers[e.pointerId];
+        releaseGesture(g, g.x, g.y, mono(), true);
+      }
+      document.addEventListener("pointerdown",down,false);
+      document.addEventListener("pointermove",move,false);
+      document.addEventListener("pointerup",release,false);
+      document.addEventListener("pointercancel",cancel,false);
+      document.addEventListener("lostpointercapture",cancel,false);
+      window.addEventListener("blur",function(){
+        var t=mono();
+        for(var id in activePointers) if(activePointers.hasOwnProperty(id)) releaseGesture(activePointers[id], activePointers[id].x, activePointers[id].y, t, true);
+        activePointers={};
+      },false);
+      document.addEventListener("visibilitychange",function(){
+        if(document.hidden){
+          var t=mono();
+          for(var id in activePointers) if(activePointers.hasOwnProperty(id)) releaseGesture(activePointers[id], activePointers[id].x, activePointers[id].y, t, true);
+          activePointers={};
+        }
+      },false);
     }
 
     // Gravity is sampled at 30 Hz; acceleration ramps between consecutive samples.
@@ -874,6 +1277,8 @@
       var n = worms.length, i, a;
       for (i = 0; i < n; i++) {
         a = worms[i];
+        if (a.dragging) continue;
+        if(!a.forceReady){a.ax=a.ay=a.fromAx=a.fromAy=0;}
         var ax = a.fromAx + (a.ax - a.fromAx) * blend;
         var ay = a.fromAy + (a.ay - a.fromAy) * blend;
         var h0 = Math.atan2(a.vy, a.vx);
@@ -883,22 +1288,60 @@
         var turn = Math.atan2(nvy, nvx) - h0;
         while (turn > Math.PI) turn -= 2 * Math.PI;
         while (turn < -Math.PI) turn += 2 * Math.PI;
-        turn = clamp(turn, -TURN * dt, TURN * dt);
+        turn=clamp(turn,-TURN*dt,TURN*dt);
+        if(a.releaseArc){
+          var arc=a.releaseArc;
+          var arcOmega=arc.sign*Math.min(6,Math.hypot(a.vx,a.vy)/arc.radius);
+          // Preserve the signed radius as excess release speed decays. Fade
+          // over a measured angle, with a time safety limit for very slow arcs.
+          var arcMix=arc.strength*(1-ease01((arc.sweep-arc.hold)/arc.fade))*(1-ease01((arc.age-5)/2));
+          var align=clamp((a.releaseAlign||0)*(1-Math.exp(-12*dt)),-4.2*dt,4.2*dt);
+          a.releaseAlign=(a.releaseAlign||0)-align;
+          turn=clamp(turn*(1-arcMix)+arcOmega*dt*arcMix+align,-7.5*dt,7.5*dt);
+          arc.sweep+=Math.abs(arcOmega)*dt;arc.age+=dt;
+          if(arc.sweep>=arc.hold+arc.fade||arc.age>=7){
+            delete a.releaseArc;delete a.releaseAge;delete a.releaseAlign;a.turnCarry=0;
+          }
+        } else if(a.releaseAge!==undefined && a.releaseAge<1.5) {
+          var age=a.releaseAge, blendBack=1-Math.exp(-age*9);
+          var align=clamp((a.releaseAlign||0)*(1-Math.exp(-12*dt)),-4.2*dt,4.2*dt);
+          a.releaseAlign=(a.releaseAlign||0)-align;
+          var carry=a.turnCarry||0;
+          turn=clamp(turn*blendBack+carry*(1-Math.exp(-2.7*dt))/2.7+align,-7.5*dt,7.5*dt);
+          a.turnCarry=carry*Math.exp(-2.7*dt);a.releaseAge+=dt;
+          if(a.releaseAge>=1.5){delete a.releaseAge;delete a.releaseAlign;a.turnCarry=0;}
+        }
         // No drag, so orbits keep their energy; old worms get a little push each
         // moment until they wander off.
         if (t - a.born > a.life) speed *= 1 + 0.05 * dt;
-        speed = clamp(speed, VMIN, VMAX);
+        // Normal maximum is the sole long-term speed ceiling. Retain the
+        // inherited excess at release, then bleed it off with distance.
+        // Start easing on the first moving step and never re-accelerate
+        // above the previous speed during the transient.
+        var speedLimit=VMAX;
+        if(a.releaseSpeedExtra>0){
+          var previousSpeed=Math.hypot(a.vx,a.vy);
+          // Scale the easing distance for particularly fast releases, so a
+          // large inherited speed cannot lose most of its momentum in one step.
+          var distanceScale=(VMAX+a.releaseSpeedExtra*0.5)*2.8;
+          var u=clamp((a.releaseDistance+previousSpeed*dt)/distanceScale,0,1);
+          speedLimit=Math.max(VMAX,Math.min(previousSpeed,VMAX+a.releaseSpeedExtra*(1-u)*(1-u)));
+        }
+        speed = clamp(speed, VMIN, speedLimit);
+        if(a.releaseSpeedExtra>0 && speed<=VMAX){delete a.releaseSpeedExtra;delete a.releaseDistance;}
         a.vx = Math.cos(h0 + turn) * speed;
         a.vy = Math.sin(h0 + turn) * speed;
         a.x += a.vx * dt; a.y += a.vy * dt;
+        if(a.releaseSpeedExtra>0) a.releaseDistance+=speed*dt;
       }
     }
 
     // The body follows the head like a rope that can only bend so far at each joint,
     // so it curves gracefully and never folds back on itself.
     var BEND = 0.32, BEND_C = Math.cos(BEND), BEND_S = Math.sin(BEND);   // radians per joint
-    function follow(w) {
+    function follow(w,dt) {
       var nodes = w.nodes;
+      var bendC=BEND_C, bendS=BEND_S;
       nodes[0][0] = w.x; nodes[0][1] = w.y;
       var sp = Math.sqrt(w.vx * w.vx + w.vy * w.vy) || 1;
       var px = -w.vx / sp, py = -w.vy / sp;           // "straight back" from the head
@@ -907,9 +1350,9 @@
         var dx = q[0] - p[0], dy = q[1] - p[1], d = Math.sqrt(dx * dx + dy * dy) || 1;
         dx /= d; dy /= d;
         var dot=px*dx+py*dy;
-        if (dot < BEND_C) {
-          var sn=px*dy-py*dx>=0?BEND_S:-BEND_S;
-          dx=px*BEND_C-py*sn; dy=px*sn+py*BEND_C;
+        if (dot < bendC) {
+          var sn=px*dy-py*dx>=0?bendS:-bendS;
+          dx=px*bendC-py*sn; dy=px*sn+py*bendC;
         }
         q[0] = p[0] + dx * w.seg;
         q[1] = p[1] + dy * w.seg;
@@ -1146,60 +1589,144 @@
     // At 120Hz each callback integrates its actual elapsed time; on 60Hz or after
     // a short missed frame, use bounded substeps and render the newest real state.
     var MOTION_MS=1000/120, SAMPLE_MS=1000/30, sampleAge=SAMPLE_MS, lastCallback=null;
+    var forceAge=SAMPLE_MS, tintAge=SAMPLE_MS, forcePeriod=SAMPLE_MS;
+    var pressure=0, demand=0, transitionFrom=0, transitionAge=0, transitionDuration=1800;
+    var overloadMs=0,recoveryMs=0,refreshMs=1000/120,refreshLearned=false;
+    var refreshSamples=[],frameCost=0,lastPaint=null,paintCredit=0;
+    function ease01(x){x=clamp(x,0,1);return x*x*(3-2*x);}
+    function quality(){
+      // Overload is continuous, with independently eased workload curves. Paint
+      // reduction is deliberately last; physics always consumes real elapsed time.
+      return {force:30-20*ease01(pressure/0.65),tint:30-24*ease01(pressure/0.65),
+        step:120-90*ease01((pressure-0.22)/0.78),paint:1000/refreshMs-(Math.max(30,1000/refreshMs)-30)*ease01((pressure-0.68)/0.32)};
+    }
+    function targetPressure(p){p=clamp(p,0,1);if(Math.abs(p-demand)<0.0001)return;transitionFrom=pressure;transitionAge=0;demand=p;}
+    function visibleCount(){
+      var count=0;
+      for(var i=0;i<worms.length;i++){
+        var w=worms[i],n=w.nodes,pad=w.r*1.12;
+        for(var j=0;j<n.length;j++){
+          var a=n[j],b=n[Math.min(j+1,n.length-1)];
+          if(Math.max(a[0],b[0])+pad>=0&&Math.min(a[0],b[0])-pad<=W&&
+             Math.max(a[1],b[1])+pad>=0&&Math.min(a[1],b[1])-pad<=H){count++;break;}
+        }
+        if(count>8)return count;
+      }
+      return count;
+    }
+    function adapt(elapsed,visible){
+      if(elapsed<=0)return;
+      if(visible<=8){
+        // Strict eligibility: no reduced quality for eight or fewer. Preserve
+        // all motion and force states; full-rate drawing resumes next callback.
+        pressure=demand=transitionFrom=transitionAge=0;overloadMs=recoveryMs=0;paintCredit=0;
+        if(elapsed>=4&&elapsed<=25){
+          refreshSamples.push(elapsed);if(refreshSamples.length>120)refreshSamples.shift();
+          if(refreshSamples.length>=12){var a=refreshSamples.slice().sort(function(a,b){return a-b;});refreshMs=a[Math.floor(a.length*0.15)];refreshLearned=true;}
+        }
+        return;
+      }
+      if(!refreshLearned&&elapsed>=4&&elapsed<=25&&frameCost<elapsed*0.65){refreshMs=elapsed;refreshLearned=true;}
+      var lag=elapsed>refreshMs*1.35||frameCost>refreshMs*0.92;
+      var spare=elapsed<refreshMs*1.20&&frameCost<refreshMs*0.65;
+      var time=Math.min(elapsed,100);
+      overloadMs=lag?overloadMs+time:Math.max(0,overloadMs-time*2);
+      recoveryMs=spare?recoveryMs+time:Math.max(0,recoveryMs-time*2);
+      if(overloadMs>=850){targetPressure(demand+0.18);overloadMs=0;recoveryMs=0;}
+      else if(recoveryMs>=2600){targetPressure(demand-0.16);recoveryMs=0;overloadMs=0;}
+      transitionAge+=time;
+      pressure=transitionFrom+(demand-transitionFrom)*ease01(transitionAge/transitionDuration);
+    }
     var renderError=false, revealed=false;
     function mono(){return window.performance&&performance.now?performance.now():now();}
     function resetTiming(){
-      lastCallback=null; sampleAge=SAMPLE_MS;
+      lastCallback=null;lastPaint=null;paintCredit=0; sampleAge=SAMPLE_MS;forceAge=tintAge=SAMPLE_MS;overloadMs=recoveryMs=0;
       for(var i=0;i<worms.length;i++) worms[i].forceReady=false;
     }
     function slowTasks(t){
       var reach=Math.sqrt(CX*CX+CY*CY), i,w;
       for(i=worms.length-1;i>=0;i--){
-        w=worms[i]; var dx=w.x-CX,dy=w.y-CY,dd=Math.sqrt(dx*dx+dy*dy),bd=barDelta(w.x,w.y);
+        w=worms[i]; if(w.dragging)continue; var dx=w.x-CX,dy=w.y-CY,dd=Math.sqrt(dx*dx+dy*dy),bd=barDelta(w.x,w.y);
         var db=Math.sqrt(bd[0]*bd[0]+bd[1]*bd[1]);
         var energy=0.5*(w.vx*w.vx+w.vy*w.vy)-GM/Math.sqrt(db*db+EPS*EPS);
         if(dd>reach*2.4||(dd>reach+w.r*8&&energy>0)) worms.splice(i,1);
       }
-      var onScreen=0;
-      for(i=0;i<worms.length;i++) if(worms[i].x>-worms[i].r&&worms[i].x<W+worms[i].r&&worms[i].y>-worms[i].r&&worms[i].y<H+worms[i].r) onScreen++;
-      if(onScreen<3&&worms.length<MAX) nextSpawn=Math.min(nextSpawn,t+1500/SPEED);
+      var onScreen=0, automatic=0;
+      for(i=0;i<worms.length;i++) {
+        w=worms[i]; if(w.manual) continue;
+        automatic++;
+        if(w.x>-w.r&&w.x<W+w.r&&w.y>-w.r&&w.y<H+w.r) onScreen++;
+      }
+      if(onScreen<3&&automatic<MAX) nextSpawn=Math.min(nextSpawn,t+1500/SPEED);
       if(t>nextSpawn){
-        if(worms.length<MAX) spawn(false,null,!proceduralWormAlive());
-        nextSpawn=t+rand(4000,9000)*(0.3+worms.length/MAX)/SPEED;
+        if(automatic<MAX) spawn(false,null,!proceduralWormAlive());
+        nextSpawn=t+rand(4000,9000)*(0.3+autoCount()/MAX)/SPEED;
       }
-      sampleGravity();
-      for(i=0;i<worms.length;i++) sampleTint(worms[i]);
     }
-    function simulate(t,ms){
-      if(sampleAge>=SAMPLE_MS-0.0001){
-        sampleAge=Math.max(0,sampleAge-SAMPLE_MS); slowTasks(t);
+    function updateActiveDrags(dt) {
+      var t=mono();
+      for(var id in activePointers) if(activePointers.hasOwnProperty(id)){
+        var g=activePointers[id], steps=Math.max(1,Math.min(4,Math.ceil(dt/(1/120*1.10))));
+        for(var j=0;j<steps;j++)updateDraggedWorm(g,dt/steps,t);
+        g.lastUpdate=t;
       }
+    }
+
+    function simulate(t,ms){
+      var profile=quality(), fp=1000/profile.force, tp=1000/profile.tint;
+      if(sampleAge>=SAMPLE_MS-0.0001){sampleAge=sampleAge%SAMPLE_MS;slowTasks(t);}
+      // Held worms are real members of the same gravity and tint simulation.
+      // Update their pose first so all other worms react to the latest position.
+      updateActiveDrags(ms/1000);
+      // Blend the CURRENT force to the newly sampled target, including when the
+      // cadence changes, so acceleration does not jump between performance states.
+      if(forceAge>=forcePeriod-0.0001 || forceAge>=fp-0.0001){
+        var oldBlend=clamp(forceAge/forcePeriod,0,1), old=[];
+        for(var i=0;i<worms.length;i++){var w=worms[i];old.push(w.forceReady?[w.fromAx+(w.ax-w.fromAx)*oldBlend,w.fromAy+(w.ay-w.fromAy)*oldBlend]:null);}
+        sampleGravity();
+        for(i=0;i<worms.length;i++)if(old[i]){worms[i].fromAx=old[i][0];worms[i].fromAy=old[i][1];}
+        forceAge=0;forcePeriod=fp;
+      }
+      if(tintAge>=tp-0.0001){for(var i=0;i<worms.length;i++)sampleTint(worms[i]);tintAge=0;}
       var dt=ms/1000*SPEED;
-      // Gravity changes smoothly over a 30Hz interval; the actual trajectory is
-      // integrated at the display rate. One motion integration is sufficient here.
-      advanceMotion(dt,clamp((sampleAge+ms*0.5)/SAMPLE_MS,0,1),t);
+      advanceMotion(dt,clamp((forceAge+ms*0.5)/forcePeriod,0,1),t);
       var e=1-Math.exp(-1.22466*dt);
-      for(var i=0;i<worms.length;i++) { follow(worms[i]); easeTint(worms[i],e); }
-      sampleAge+=ms;
+      for(var i=0;i<worms.length;i++){if(!worms[i].dragging)follow(worms[i],dt);easeTint(worms[i],e);}
+      sampleAge+=ms;forceAge+=ms;tintAge+=ms;
+    }
+    function wormOpacity(w,t){
+      // Startup uses the shared canvas fade. Manual creations retain their short
+      // fade; ordinary arrivals are opaque from birth, entirely outside the view.
+      return w.manual?clamp((t-w.born)/120,0,1):1;
     }
     function frame(stamp){
       raf(frame);
-      if(document.hidden){lastCallback=null;return;}
-      var t=now(),ts=typeof stamp==="number"?stamp:mono();
-      var elapsed=lastCallback===null?0:ts-lastCallback;
-      lastCallback=ts;
-      if(elapsed<0||elapsed>250){elapsed=0;sampleAge=SAMPLE_MS;for(var j=0;j<worms.length;j++) worms[j].forceReady=false;}
+      if(document.hidden){lastCallback=null;lastPaint=null;return;}
+      var started=mono(),t=now(),ts=typeof stamp==="number"?stamp:started;
+      var elapsed=lastCallback===null?0:ts-lastCallback;lastCallback=ts;
+      if(elapsed<0){elapsed=0;resetTiming();}
       if(!revealed){revealed=true;cv.style.opacity="1";revealClock();}
       if(t-lastMeasure>2000){measureBar();lastMeasure=t;}
-      // No accumulator/interpolation: substep real elapsed time. A 10% tolerance
-      // prevents tiny timestamp fluctuations at 120Hz from doubling the work.
-      elapsed=Math.min(elapsed,MOTION_MS*4);
-      var count=Math.max(1,Math.ceil(elapsed/(MOTION_MS*1.10))), dt=elapsed/count;
-      if(elapsed>0) for(var k=0;k<count;k++) simulate(t,dt);
-      ctx.clearRect(0,0,W,H);
-      try{
-        for(var i=0;i<worms.length;i++) drawWorm(worms[i],clamp((t-worms[i].born)/1500,0,1));
-      }catch(e){if(!renderError&&window.console&&console.error) console.error("Clock rendering:",e);renderError=true;}
+      var visible=visibleCount();adapt(elapsed,visible);
+      var profile=quality(),step=1000/profile.step;
+      // Consume the actual foreground elapsed time; never silently drop it as
+      // the old 33ms cap did. Bound the work, not the elapsed time. Large stalls
+      // necessarily have coarser physics; there is no artificial slow motion.
+      var count=Math.max(1,Math.min(12,Math.ceil(elapsed/(step*1.10)))),dt=elapsed/count;
+      if(elapsed>0)for(var k=0;k<count;k++)simulate(t,dt);
+      // Recheck because a worm can cross the edge during this integration.
+      if(pressure>0&&visibleCount()<=8){pressure=demand=transitionFrom=transitionAge=0;profile=quality();paintCredit=0;}
+      // Fractional paint cadence spreads skipped callbacks across the easing
+      // curve instead of immediately switching to every second or fourth frame.
+      var nativePaint=pressure<=0.68,paintPeriod=1000/profile.paint;
+      paintCredit=Math.min(paintPeriod*2,paintCredit+elapsed);
+      if(nativePaint||lastPaint===null||paintCredit>=paintPeriod-refreshMs*0.12){
+        paintCredit=nativePaint?0:Math.max(0,paintCredit-paintPeriod);
+        lastPaint=ts;ctx.clearRect(0,0,W,H);
+        try{for(var i=0;i<worms.length;i++)drawWorm(worms[i],wormOpacity(worms[i],t));}
+        catch(e){if(!renderError&&window.console&&console.error)console.error("Clock rendering:",e);renderError=true;}
+      }
+      frameCost=frameCost*0.82+(mono()-started)*0.18;
     }
     if(document.addEventListener) document.addEventListener("visibilitychange",resetTiming,false);
 
@@ -1212,11 +1739,12 @@
         var sx = CX - ox, sy = CY - oy;
         for (var i = 0; i < worms.length; i++) {
           var w = worms[i];
+          if(w.dragging){w.forceReady=false;continue;}
           w.x += sx; w.y += sy;
           for (var k = 0; k < w.nodes.length; k++) { w.nodes[k][0] += sx; w.nodes[k][1] += sy; }
           w.forceReady=false;
         }
-        sampleAge=SAMPLE_MS;
+        sampleAge=SAMPLE_MS;forceAge=forcePeriod;tintAge=1000/quality().tint;
       }, 200);
     }
 
@@ -1226,6 +1754,7 @@
       for (var gr=0;gr<=LROWS;gr++) gamutFor(gr);
       spawn(true, 0, true); spawn(true, 1, false); spawn(true, 2, false); spawn(true, 3, false);
       nextSpawn = now() + 8000 / SPEED;
+      installLaunchGestures();
       raf(frame);
       if (window.addEventListener) window.addEventListener("resize", onResize, false);
     }
